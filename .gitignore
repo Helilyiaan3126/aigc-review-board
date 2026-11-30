@@ -1,0 +1,18 @@
+# Runtime state, local overrides & caches
+data/
+config.json
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS
+.DS_Store
+Thumbs.db

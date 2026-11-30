@@ -1,0 +1,1060 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AIGC Director Review Board</title>
+<style>
+:root {
+  --bg: #111215;
+  --bg-elev: #181a1f;
+  --bg-card: #1e2128;
+  --bg-hover: #252932;
+  --border: #2c313c;
+  --border-strong: #3d4454;
+  --text: #eef0f4;
+  --text-dim: #9aa3b2;
+  --text-muted: #6c7484;
+  --accent: #e5a95c;
+  --accent-dim: rgba(229, 169, 92, 0.16);
+  --green: #4cc38a;
+  --green-dim: rgba(76, 195, 138, 0.16);
+  --red: #e56b6f;
+  --red-dim: rgba(229, 107, 111, 0.16);
+  --blue: #68a4f1;
+  --blue-dim: rgba(104, 164, 241, 0.16);
+  --purple: #b58cff;
+  --purple-dim: rgba(181, 140, 255, 0.16);
+  --radius: 10px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text); font-family: var(--font);
+  font-size: 13px; line-height: 1.5;
+}
+button, input, textarea, select { font-family: inherit; font-size: inherit; color: inherit; }
+button {
+  cursor: pointer; border: 1px solid var(--border); background: var(--bg-card);
+  border-radius: 7px; padding: 5px 10px; transition: background .15s, border-color .15s;
+  display: inline-flex; align-items: center; gap: 5px;
+}
+button:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+button.primary { background: var(--accent); color: #16120c; border-color: var(--accent); font-weight: 600; }
+button.primary:hover { filter: brightness(1.07); }
+button.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+button.st-pass.active { background: var(--green-dim); border-color: var(--green); color: var(--green); }
+button.st-rework.active { background: var(--red-dim); border-color: var(--red); color: var(--red); }
+button.st-hold.active { background: var(--blue-dim); border-color: var(--blue); color: var(--blue); }
+
+.app { display: flex; flex-direction: column; height: 100vh; }
+
+/* Topbar */
+.topbar {
+  height: 54px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 16px; background: var(--bg-elev); border-bottom: 1px solid var(--border); gap: 12px; z-index: 30;
+}
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand-logo {
+  width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #e5a95c, #c76b48);
+  display: grid; place-items: center; font-weight: 800; color: #16120c; font-size: 13px; flex-shrink: 0;
+}
+.brand-title { font-weight: 700; font-size: 14px; white-space: nowrap; }
+.brand-sub { font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-tabs { display: flex; background: var(--bg); padding: 3px; border-radius: 9px; border: 1px solid var(--border); gap: 2px; }
+.nav-tabs button { border: none; background: transparent; padding: 5px 12px; border-radius: 6px; color: var(--text-dim); font-weight: 600; }
+.nav-tabs button.active { background: var(--bg-card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.35); }
+.top-actions { display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--bg); white-space: nowrap;
+}
+.pill.ok { background: var(--green-dim); color: var(--green); border-color: rgba(76,195,138,.4); }
+.pill.warn { background: var(--accent-dim); color: var(--accent); border-color: rgba(229,169,92,.4); }
+.pill.err { background: var(--red-dim); color: var(--red); border-color: rgba(229,107,111,.4); }
+.pill.blue { background: var(--blue-dim); color: var(--blue); border-color: rgba(104,164,241,.4); }
+.pill.purple { background: var(--purple-dim); color: var(--purple); border-color: rgba(181,140,255,.4); }
+.pill.muted { color: var(--text-dim); }
+
+.main { flex: 1; min-height: 0; position: relative; display: flex; overflow: hidden; }
+.view { flex: 1; min-width: 0; height: 100%; overflow: auto; display: none; }
+.view.active { display: block; }
+
+/* Toolbar */
+.toolbar {
+  position: sticky; top: 0; z-index: 15; display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: 10px; padding: 10px 20px;
+  background: rgba(17,18,21,0.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border);
+}
+.filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.search-input {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 7px;
+  padding: 5px 10px; width: 220px; outline: none;
+}
+.search-input:focus { border-color: var(--accent); }
+
+/* Deliverables banner */
+.deliv-strip {
+  margin: 14px 20px 0; padding: 12px 16px; border-radius: var(--radius);
+  background: linear-gradient(90deg, rgba(229,169,92,0.12), rgba(30,33,40,0.95));
+  border: 1px solid rgba(229,169,92,0.35); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+}
+
+/* Storyboard grid */
+.grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 16px; padding: 16px 20px 40px;
+}
+.card {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s;
+}
+.card:hover { border-color: var(--border-strong); }
+.card-head {
+  padding: 10px 12px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+  border-bottom: 1px solid var(--border); background: rgba(255,255,255,.015);
+}
+.card-title { font-weight: 700; font-size: 13.5px; }
+.card-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.video-box {
+  position: relative; background: #090a0c; height: 270px; display: flex; align-items: center; justify-content: center;
+}
+.video-box video { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.card-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+.take-strip { display: flex; flex-wrap: wrap; gap: 5px; }
+.take-chip {
+  font-size: 11px; padding: 3px 7px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text-dim); cursor: pointer; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.take-chip:hover { border-color: var(--border-strong); color: var(--text); }
+.take-chip.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.take-chip.picked { box-shadow: inset 0 0 0 1px var(--green); }
+
+.meta-line { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--text-dim); align-items: center; }
+.ref-strip { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+.ref-mini {
+  flex-shrink: 0; width: 52px; text-align: center; cursor: pointer;
+}
+.ref-mini img {
+  width: 52px; height: 52px; object-fit: cover; border-radius: 5px;
+  border: 1px solid var(--border); display: block; background: #0a0c0f;
+}
+.ref-mini span { display: block; font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+
+.card-note-box {
+  width: 100%; min-height: 44px; max-height: 120px; resize: vertical;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 8px; font-size: 12px; outline: none;
+}
+.card-note-box:focus { border-color: var(--accent); }
+.card-foot {
+  padding: 8px 12px; border-top: 1px solid var(--border); display: flex; align-items: center;
+  justify-content: space-between; gap: 6px; background: rgba(0,0,0,.12);
+}
+
+/* Drawer */
+.drawer-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,.62); backdrop-filter: blur(3px);
+  z-index: 60; display: none; justify-content: flex-end;
+}
+.drawer-backdrop.open { display: flex; }
+.drawer {
+  width: min(1040px, 95vw); height: 100%; background: var(--bg-elev);
+  border-left: 1px solid var(--border-strong); display: flex; flex-direction: column; overflow: hidden;
+}
+.drawer-head {
+  padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center;
+  justify-content: space-between; gap: 12px; flex-shrink: 0;
+}
+.drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px 36px; display: flex; flex-direction: column; gap: 16px; }
+.player-stage {
+  background: #090a0c; border: 1px solid var(--border); border-radius: var(--radius); padding: 10px;
+}
+.single-video { width: 100%; max-height: 460px; object-fit: contain; background: #000; border-radius: 6px; display: block; }
+.compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.compare-col { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.compare-col video { width: 100%; max-height: 360px; object-fit: contain; background: #000; border-radius: 6px; }
+
+.section-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+.section-title { font-weight: 700; font-size: 13px; margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bound-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; }
+.bound-card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.bound-card img { width: 100%; height: 155px; object-fit: contain; background: #08090b; display: block; cursor: zoom-in; }
+.bound-card .bcap { padding: 7px 8px; font-size: 11px; color: var(--text-dim); word-break: break-all; }
+.bound-card .bcap strong { color: var(--accent); display: block; margin-bottom: 2px; }
+.prompt-pre {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px; white-space: pre-wrap; font-size: 12.5px; line-height: 1.6; max-height: 300px; overflow-y: auto;
+}
+.takes-list { display: flex; flex-direction: column; gap: 6px; }
+.take-row {
+  padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer;
+}
+.take-row:hover { border-color: var(--border-strong); }
+.take-row.active { border-color: var(--accent); background: rgba(229,169,92,.09); }
+.drawer-textarea {
+  width: 100%; min-height: 92px; resize: vertical; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px; outline: none; font-size: 13px;
+}
+.drawer-textarea:focus { border-color: var(--accent); }
+.save-indicator { font-size: 11px; color: var(--green); }
+
+/* Assets view */
+.assets-wrap { padding: 16px 20px 48px; }
+.section-h {
+  font-size: 14px; font-weight: 700; margin: 22px 0 10px; padding-bottom: 6px;
+  border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between;
+}
+.asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 12px; }
+.asset-tile { background: var(--bg-card); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; display: flex; flex-direction: column; }
+.asset-thumb { height: 175px; background: #090a0c; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.asset-thumb img { width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+.asset-meta { padding: 8px 10px; font-size: 11.5px; display: flex; flex-direction: column; gap: 5px; flex: 1; }
+.asset-name { font-weight: 600; word-break: break-all; }
+.usage-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: auto; }
+.usage-tag {
+  font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--blue-dim);
+  color: var(--blue); border: 1px solid rgba(104,164,241,.3); cursor: pointer;
+}
+.usage-tag:hover { background: var(--accent-dim); color: var(--accent); border-color: var(--accent); }
+
+/* Canvas view */
+.canvas-shell { position: relative; width: 100%; height: 100%; overflow: hidden; background: radial-gradient(circle at 1px 1px, #232732 1px, transparent 0) 0 0 / 24px 24px var(--bg); cursor: grab; }
+.canvas-shell.panning { cursor: grabbing; }
+.canvas-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; padding: 36px; display: grid; grid-template-columns: repeat(5, 290px); gap: 22px; }
+.canvas-hud { position: absolute; right: 18px; bottom: 18px; z-index: 20; display: flex; gap: 6px; background: rgba(24,26,31,.92); padding: 6px; border: 1px solid var(--border); border-radius: 9px; }
+
+/* Lightbox */
+.lightbox {
+  position: fixed; inset: 0; background: rgba(0,0,0,.88); z-index: 90;
+  display: none; flex-direction: column; align-items: center; justify-content: center; padding: 24px;
+}
+.lightbox.open { display: flex; }
+.lightbox img { max-width: 92vw; max-height: 82vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--border-strong); }
+.lightbox-cap { margin-top: 12px; color: var(--text); font-size: 13px; text-align: center; max-width: 90vw; word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">H3</div>
+      <div>
+        <div class="brand-title" id="boardTitle">AIGC Director Review Board</div>
+        <div class="brand-sub" id="boardSub">加载真实磁盘状态中...</div>
+      </div>
+    </div>
+    <div class="nav-tabs">
+      <button class="active" data-tab="storyboard" onclick="switchTab('storyboard')">分镜审片墙</button>
+      <button data-tab="assets" onclick="switchTab('assets')">全部项目资产库</button>
+      <button data-tab="canvas" onclick="switchTab('canvas')">全景画布</button>
+    </div>
+    <div class="top-actions">
+      <span class="pill ok" id="statPass">✓ 0</span>
+      <span class="pill err" id="statRework">✗ 0</span>
+      <span class="pill blue" id="statHold">? 0</span>
+      <button onclick="manualRescan()" title="重新扫描磁盘最新成片与资产（不会自动轮询打断打字）">刷新扫描</button>
+      <button onclick="location.href='/api/export?fmt=csv'">导出 CSV</button>
+      <button onclick="location.href='/api/export?fmt=json'">导出 JSON</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <!-- View 1: Storyboard -->
+    <section class="view active" id="view-storyboard">
+      <div class="toolbar">
+        <div class="filter-group" id="sbFilters">
+          <button class="active" data-f="all" onclick="setFilter('all')">全部 20 镜</button>
+          <button data-f="pass" onclick="setFilter('pass')">✓ 已通过</button>
+          <button data-f="rework" onclick="setFilter('rework')">✗ 需修改</button>
+          <button data-f="hold" onclick="setFilter('hold')">? 待定</button>
+          <button data-f="unreviewed" onclick="setFilter('unreviewed')">⬜ 未审</button>
+          <button data-f="multi" onclick="setFilter('multi')">多版本可对比</button>
+        </div>
+        <div class="filter-group">
+          <input class="search-input" id="sbSearch" placeholder="按镜号 / 名称 / 意见 / 资产名筛选..." oninput="applyStoryboardFilter()" />
+        </div>
+      </div>
+      <div id="delivStrip"></div>
+      <div class="grid" id="sbGrid"></div>
+    </section>
+
+    <!-- View 2: Assets -->
+    <section class="view" id="view-assets">
+      <div class="toolbar">
+        <div class="filter-group" id="assetFilters">
+          <button class="active" data-af="all" onclick="setAssetFilter('all')">全部资产</button>
+          <button data-af="used" onclick="setAssetFilter('used')">已被成片实际绑定</button>
+          <button data-af="unused" onclick="setAssetFilter('unused')">暂未被绑定</button>
+          <button data-af="generated" onclick="setAssetFilter('generated')">本轮新增/修图 (A/F)</button>
+          <button data-af="characters" onclick="setAssetFilter('characters')">角色定稿</button>
+          <button data-af="scenes" onclick="setAssetFilter('scenes')">场景定稿</button>
+          <button data-af="voices" onclick="setAssetFilter('voices')">音色配音</button>
+        </div>
+        <input class="search-input" id="assetSearch" placeholder="搜索资产文件名或绑定镜号..." oninput="renderAssetsView()" />
+      </div>
+      <div class="assets-wrap" id="assetsWrap"></div>
+    </section>
+
+    <!-- View 3: Infinite Canvas -->
+    <section class="view" id="view-canvas">
+      <div class="canvas-shell" id="canvasShell">
+        <div class="canvas-stage" id="canvasStage"></div>
+        <div class="canvas-hud">
+          <button onclick="zoomCanvas(1.18)">放大 +</button>
+          <button onclick="zoomCanvas(0.85)">缩小 -</button>
+          <button onclick="resetCanvas()">适配全览</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Detail & Compare Drawer -->
+<div class="drawer-backdrop" id="drawerBackdrop" onclick="if(event.target===this) closeDrawer()">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div style="min-width:0;">
+        <div style="font-size:15px;font-weight:700;" id="drawerTitle">S01</div>
+        <div style="font-size:11.5px;color:var(--text-dim);margin-top:2px;" id="drawerSub"></div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+        <button onclick="navShot(-1)">← 上一镜</button>
+        <button onclick="navShot(1)">下一镜 →</button>
+        <button id="btnCompare" onclick="toggleCompare()">双片并排对比</button>
+        <button onclick="closeDrawer()">关闭 Esc</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </div>
+</div>
+
+<!-- Lightbox -->
+<div class="lightbox" id="lightbox" onclick="closeLightbox()">
+  <img id="lbImg" src="" alt="" />
+  <div class="lightbox-cap" id="lbCap"></div>
+</div>
+
+<script>
+const STATE = {
+  project: null,
+  reviews: { shots: {}, takes: {} },
+  filter: 'all',
+  assetFilter: 'all',
+  selectedTakeByShot: {},
+  drawerShotId: null,
+  compareMode: false,
+  compareA: 0,
+  compareB: 1,
+  assetsRendered: false,
+  canvasBuilt: false,
+  saveTimers: {},
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function getShot(sid) {
+  return (STATE.project?.shots || []).find(s => s.shot_id === sid);
+}
+
+function getShotReview(sid) {
+  if (!STATE.reviews.shots[sid]) STATE.reviews.shots[sid] = { status: '', picked_take_id: '', note: '', updated_at: '' };
+  return STATE.reviews.shots[sid];
+}
+
+function getTakeReview(tid) {
+  if (!STATE.reviews.takes[tid]) STATE.reviews.takes[tid] = { verdict: '', note: '', updated_at: '' };
+  return STATE.reviews.takes[tid];
+}
+
+function getActiveTake(shot) {
+  if (!shot || !shot.takes.length) return null;
+  const tid = STATE.selectedTakeByShot[shot.shot_id] || getShotReview(shot.shot_id).picked_take_id;
+  return shot.takes.find(t => t.take_id === tid) || shot.takes[0];
+}
+
+function statusPillHtml(st) {
+  if (st === 'pass') return '<span class="pill ok">✓ 已通过</span>';
+  if (st === 'rework') return '<span class="pill err">✗ 需修改</span>';
+  if (st === 'hold') return '<span class="pill blue">? 待定</span>';
+  return '<span class="pill muted">⬜ 未审</span>';
+}
+
+function provenancePillHtml(t) {
+  if (t.provenance === 'receipt_verified') return '<span class="pill ok">✓ 实测回执验真</span>';
+  if (t.provenance === 'legacy_workflow_verified') return '<span class="pill purple">✓ 历史工作流验真</span>';
+  return '<span class="pill warn">ℹ️ 外部生成·无本地绑定</span>';
+}
+
+function probeText(t) {
+  const p = t.probe || {};
+  const dim = p.width ? `${p.width}×${p.height}` : '?';
+  const dur = p.duration != null ? `${p.duration}s` : '?';
+  const fps = p.fps ? `${p.fps}fps` : '';
+  const aud = p.has_audio ? '有声' : '无声';
+  return `${dim} · ${dur} ${fps} · ${p.size_mb ?? '?'}MB · ${aud}`;
+}
+
+async function persistReview(payload, indicatorEl) {
+  if (indicatorEl) indicatorEl.textContent = '保存中...';
+  try {
+    const r = await fetch('/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (d.ok && indicatorEl) {
+      indicatorEl.textContent = '已自动保存 ' + (d.saved_at || '').slice(11);
+    }
+  } catch (e) {
+    if (indicatorEl) indicatorEl.textContent = '保存失败: ' + e.message;
+  }
+}
+
+function updateTopStats() {
+  let pass = 0, rework = 0, hold = 0;
+  for (const s of (STATE.project?.shots || [])) {
+    const st = getShotReview(s.shot_id).status;
+    if (st === 'pass') pass++;
+    else if (st === 'rework') rework++;
+    else if (st === 'hold') hold++;
+  }
+  document.getElementById('statPass').textContent = `✓ ${pass}`;
+  document.getElementById('statRework').textContent = `✗ ${rework}`;
+  document.getElementById('statHold').textContent = `? ${hold}`;
+}
+
+// Targeted zero-flicker DOM updates (NEVER rebuild videos or destroy focused inputs!)
+function syncShotStatusDom(sid) {
+  const rev = getShotReview(sid);
+  updateTopStats();
+  // Update card pill & buttons without touching <video> or <textarea>
+  const card = document.querySelector(`.card[data-shot="${sid}"]`);
+  if (card) {
+    const pillBox = card.querySelector('[data-role="status-pill"]');
+    if (pillBox) pillBox.innerHTML = statusPillHtml(rev.status);
+    card.querySelectorAll('[data-set-status]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.setStatus === rev.status);
+    });
+    card.querySelectorAll('.take-chip').forEach(ch => {
+      ch.classList.toggle('picked', ch.dataset.takeId === rev.picked_take_id);
+    });
+  }
+  // Update drawer buttons if currently open on this shot
+  if (STATE.drawerShotId === sid) {
+    document.querySelectorAll('#drawerBody [data-drawer-status]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.drawerStatus === rev.status);
+    });
+    document.querySelectorAll('#drawerBody [data-pick-btn]').forEach(btn => {
+      const isPicked = btn.dataset.pickBtn === rev.picked_take_id;
+      btn.classList.toggle('active', isPicked);
+      btn.textContent = isPicked ? '★ 已设为本镜定片' : '设为本镜定片';
+    });
+  }
+}
+
+function setShotStatus(sid, st) {
+  const rev = getShotReview(sid);
+  rev.status = rev.status === st ? '' : st;
+  syncShotStatusDom(sid);
+  const ind = document.getElementById(`save-shot-${sid}`) || document.getElementById(`card-save-${sid}`);
+  persistReview({ scope: 'shot', shot_id: sid, status: rev.status }, ind);
+}
+
+function pickShotTake(sid, tid) {
+  const rev = getShotReview(sid);
+  rev.picked_take_id = tid;
+  syncShotStatusDom(sid);
+  const ind = document.getElementById(`save-shot-${sid}`) || document.getElementById(`card-save-${sid}`);
+  persistReview({ scope: 'shot', shot_id: sid, picked_take_id: tid }, ind);
+}
+
+function onShotNoteInput(sid, val, source) {
+  const rev = getShotReview(sid);
+  rev.note = val;
+  // Sync the other textarea (card <-> drawer) ONLY if it is NOT the focused element
+  if (source !== 'card') {
+    const cardTa = document.querySelector(`.card[data-shot="${sid}"] .card-note-box`);
+    if (cardTa && document.activeElement !== cardTa) cardTa.value = val;
+  }
+  if (source !== 'drawer') {
+    const drTa = document.getElementById(`drawer-note-${sid}`);
+    if (drTa && document.activeElement !== drTa) drTa.value = val;
+  }
+  const ind = source === 'drawer' ? document.getElementById(`save-shot-${sid}`) : document.getElementById(`card-save-${sid}`);
+  if (ind) ind.textContent = '编辑中...';
+  clearTimeout(STATE.saveTimers['shot_' + sid]);
+  STATE.saveTimers['shot_' + sid] = setTimeout(() => {
+    persistReview({ scope: 'shot', shot_id: sid, note: val }, ind);
+  }, 420);
+}
+
+function onTakeNoteInput(tid, val) {
+  const tr = getTakeReview(tid);
+  tr.note = val;
+  const ind = document.getElementById(`save-take-${tid}`);
+  if (ind) ind.textContent = '编辑中...';
+  clearTimeout(STATE.saveTimers['take_' + tid]);
+  STATE.saveTimers['take_' + tid] = setTimeout(() => {
+    persistReview({ scope: 'take', take_id: tid, note: val }, ind);
+  }, 420);
+}
+
+// Switch active take inside ONE single card (never touches other 19 cards!)
+function switchCardTake(sid, tid) {
+  STATE.selectedTakeByShot[sid] = tid;
+  const shot = getShot(sid);
+  const take = getActiveTake(shot);
+  const card = document.querySelector(`.card[data-shot="${sid}"]`);
+  if (!card || !take) return;
+  const vid = card.querySelector('video');
+  if (vid) {
+    vid.pause();
+    vid.src = take.url;
+    vid.load();
+  }
+  card.querySelectorAll('.take-chip').forEach(ch => {
+    ch.classList.toggle('active', ch.dataset.takeId === tid);
+  });
+  const metaEl = card.querySelector('[data-role="take-meta"]');
+  if (metaEl) metaEl.innerHTML = buildCardMetaHtml(take);
+  const refEl = card.querySelector('[data-role="take-refs"]');
+  if (refEl) refEl.innerHTML = buildCardRefsHtml(take);
+}
+
+function buildCardMetaHtml(t) {
+  return `
+    ${provenancePillHtml(t)}
+    <span>${esc(t.profile || 'unknown')}</span>
+    <span>· ${esc(probeText(t))}</span>
+  `;
+}
+
+function buildCardRefsHtml(t) {
+  if (!t.bound_assets || !t.bound_assets.length) {
+    return `<div style="font-size:11px;color:var(--text-muted);padding:4px 0;">${esc(t.provenance_label)}</div>`;
+  }
+  return `<div class="ref-strip">${t.bound_assets.map(a => `
+    <div class="ref-mini" title="${esc(a.slot + ' · ' + a.rel_path)}" onclick="${a.url ? `openLightbox('${a.url}','${esc(a.slot + ' · ' + a.name + ' (' + a.rel_path + ')')}')` : ''}">
+      ${a.url ? `<img src="${a.url}" loading="lazy" />` : `<div style="width:52px;height:52px;background:#2a1919;border:1px solid var(--red);border-radius:5px;display:grid;place-items:center;font-size:10px;color:var(--red);">缺失</div>`}
+      <span>${esc(a.name)}</span>
+    </div>
+  `).join('')}</div>`;
+}
+
+function renderDeliverables() {
+  const list = STATE.project?.deliverables || [];
+  const box = document.getElementById('delivStrip');
+  if (!list.length) { box.innerHTML = ''; return; }
+  const d = list[0];
+  box.innerHTML = `
+    <div class="deliv-strip">
+      <div>
+        <div style="font-weight:700;color:var(--accent);">🎬 最新串联样片：${esc(d.name)}</div>
+        <div style="font-size:11.5px;color:var(--text-dim);">${esc(d.rel_path)} · ${d.probe.width}×${d.probe.height} · ${d.probe.duration}s · ${d.probe.size_mb}MB · ${d.probe.has_audio ? '有声' : '无声'}</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button class="primary" onclick="openDeliverablePlayer('${d.url}','${esc(d.name)}')">▶ 弹窗观看全片串联样片</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderStoryboard() {
+  const grid = document.getElementById('sbGrid');
+  const shots = STATE.project?.shots || [];
+  grid.innerHTML = shots.map(s => {
+    const rev = getShotReview(s.shot_id);
+    const take = getActiveTake(s);
+    const chips = s.takes.map(t => `
+      <span class="take-chip ${take && t.take_id === take.take_id ? 'active' : ''} ${rev.picked_take_id === t.take_id ? 'picked' : ''}"
+        data-take-id="${esc(t.take_id)}"
+        title="${esc(t.label + ' | ' + t.rel_path)}"
+        onclick="switchCardTake('${s.shot_id}','${esc(t.take_id)}')">${esc(t.label)}</span>
+    `).join('');
+    return `
+      <article class="card" data-shot="${s.shot_id}">
+        <div class="card-head">
+          <div style="min-width:0;">
+            <div class="card-title">${s.shot_id} · ${esc(s.title)}</div>
+            <div class="card-sub">${esc(s.time_span)} · 共 ${s.takes.length} 个真实版本</div>
+          </div>
+          <div data-role="status-pill">${statusPillHtml(rev.status)}</div>
+        </div>
+        <div class="video-box">
+          ${take ? `<video src="${take.url}" controls preload="metadata" playsinline></video>` : '<div style="color:var(--text-muted);">暂无成片</div>'}
+        </div>
+        <div class="card-body">
+          <div class="take-strip">${chips}</div>
+          <div class="meta-line" data-role="take-meta">${take ? buildCardMetaHtml(take) : ''}</div>
+          <div data-role="take-refs">${take ? buildCardRefsHtml(take) : ''}</div>
+          <textarea class="card-note-box" placeholder="直接打字写导演意见（自动保存，零闪屏）..."
+            oninput="onShotNoteInput('${s.shot_id}', this.value, 'card')">${esc(rev.note || '')}</textarea>
+        </div>
+        <div class="card-foot">
+          <div style="display:flex;gap:4px;">
+            <button class="st-pass ${rev.status==='pass'?'active':''}" data-set-status="pass" onclick="setShotStatus('${s.shot_id}','pass')">✓ 通过</button>
+            <button class="st-rework ${rev.status==='rework'?'active':''}" data-set-status="rework" onclick="setShotStatus('${s.shot_id}','rework')">✗ 改</button>
+            <button class="st-hold ${rev.status==='hold'?'active':''}" data-set-status="hold" onclick="setShotStatus('${s.shot_id}','hold')">?</button>
+          </div>
+          <span class="save-indicator" id="card-save-${s.shot_id}"></span>
+          <div style="display:flex;gap:4px;">
+            ${s.takes.length >= 2 ? `<button onclick="openDrawer('${s.shot_id}', true)">对比</button>` : ''}
+            <button class="primary" onclick="openDrawer('${s.shot_id}', false)">详情与绑定</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }).join('');
+  applyStoryboardFilter();
+}
+
+function setFilter(f) {
+  STATE.filter = f;
+  document.querySelectorAll('#sbFilters button').forEach(b => b.classList.toggle('active', b.dataset.f === f));
+  applyStoryboardFilter();
+}
+
+function applyStoryboardFilter() {
+  const q = (document.getElementById('sbSearch').value || '').trim().toLowerCase();
+  for (const s of (STATE.project?.shots || [])) {
+    const card = document.querySelector(`.card[data-shot="${s.shot_id}"]`);
+    if (!card) continue;
+    const rev = getShotReview(s.shot_id);
+    let ok = true;
+    if (STATE.filter === 'pass') ok = rev.status === 'pass';
+    else if (STATE.filter === 'rework') ok = rev.status === 'rework';
+    else if (STATE.filter === 'hold') ok = rev.status === 'hold';
+    else if (STATE.filter === 'unreviewed') ok = !rev.status;
+    else if (STATE.filter === 'multi') ok = s.takes.length >= 2;
+    if (ok && q) {
+      const hay = [
+        s.shot_id, s.title, rev.note || '',
+        ...s.takes.map(t => t.label + ' ' + t.filename + ' ' + (t.bound_assets || []).map(a => a.name).join(' '))
+      ].join(' ').toLowerCase();
+      ok = hay.includes(q);
+    }
+    card.style.display = ok ? '' : 'none';
+  }
+}
+
+/* Drawer */
+function openDrawer(sid, startCompare = false) {
+  const shot = getShot(sid);
+  if (!shot) return;
+  STATE.drawerShotId = sid;
+  STATE.compareMode = Boolean(startCompare && shot.takes.length >= 2);
+  STATE.compareA = 0;
+  STATE.compareB = Math.min(1, shot.takes.length - 1);
+  if (!STATE.selectedTakeByShot[sid]) {
+    const t = getActiveTake(shot);
+    if (t) STATE.selectedTakeByShot[sid] = t.take_id;
+  }
+  document.getElementById('drawerBackdrop').classList.add('open');
+  renderDrawer();
+}
+
+function closeDrawer() {
+  document.querySelectorAll('#drawerBody video').forEach(v => v.pause());
+  document.getElementById('drawerBackdrop').classList.remove('open');
+  STATE.drawerShotId = null;
+}
+
+function navShot(delta) {
+  const shots = STATE.project?.shots || [];
+  const idx = shots.findIndex(s => s.shot_id === STATE.drawerShotId);
+  if (idx < 0) return;
+  const next = shots[(idx + delta + shots.length) % shots.length];
+  openDrawer(next.shot_id, false);
+}
+
+function toggleCompare() {
+  const shot = getShot(STATE.drawerShotId);
+  if (!shot || shot.takes.length < 2) return;
+  STATE.compareMode = !STATE.compareMode;
+  renderDrawer();
+}
+
+function selectDrawerTake(sid, tid) {
+  STATE.selectedTakeByShot[sid] = tid;
+  STATE.compareMode = false;
+  switchCardTake(sid, tid);
+  renderDrawer();
+}
+
+function syncCompareVideos(action) {
+  const va = document.getElementById('cmpVidA');
+  const vb = document.getElementById('cmpVidB');
+  if (!va || !vb) return;
+  if (action === 'play') { va.play(); vb.play(); }
+  else if (action === 'pause') { va.pause(); vb.pause(); }
+  else if (action === 'reset') { va.currentTime = 0; vb.currentTime = 0; va.play(); vb.play(); }
+}
+
+function renderDrawer() {
+  const shot = getShot(STATE.drawerShotId);
+  if (!shot) return;
+  const rev = getShotReview(shot.shot_id);
+  const take = getActiveTake(shot);
+  const btnCmp = document.getElementById('btnCompare');
+  btnCmp.style.display = shot.takes.length >= 2 ? 'inline-flex' : 'none';
+  btnCmp.classList.toggle('active', STATE.compareMode);
+
+  document.getElementById('drawerTitle').textContent = `${shot.shot_id} · ${shot.title}`;
+  document.getElementById('drawerSub').textContent =
+    `${shot.time_span} · 共 ${shot.takes.length} 条真实版本` +
+    (take ? ` · 当前查看：${take.label}（实绑 ${take.bound_assets.length} 项资产）` : '');
+
+  let playerHtml = '';
+  if (STATE.compareMode && shot.takes.length >= 2) {
+    const tA = shot.takes[STATE.compareA] || shot.takes[0];
+    const tB = shot.takes[STATE.compareB] || shot.takes[1];
+    const opts = (selIdx) => shot.takes.map((t, i) => `<option value="${i}" ${i===selIdx?'selected':''}>${esc(t.label)} (${t.probe.width}×${t.probe.height})</option>`).join('');
+    playerHtml = `
+      <div class="player-stage">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+          <strong>双片并排同步对比（各自显示真实绑定参考图）</strong>
+          <div style="display:flex;gap:6px;">
+            <button class="primary" onclick="syncCompareVideos('play')">▶ 同步播放</button>
+            <button onclick="syncCompareVideos('pause')">⏸ 同步暂停</button>
+            <button onclick="syncCompareVideos('reset')">↺ 从头同步</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="compare-col">
+            <select style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:5px;" onchange="STATE.compareA=Number(this.value);renderDrawer();">${opts(STATE.compareA)}</select>
+            <video id="cmpVidA" src="${tA.url}" controls preload="metadata"></video>
+            <div class="meta-line">${buildCardMetaHtml(tA)}</div>
+            ${buildCardRefsHtml(tA)}
+          </div>
+          <div class="compare-col">
+            <select style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:5px;" onchange="STATE.compareB=Number(this.value);renderDrawer();">${opts(STATE.compareB)}</select>
+            <video id="cmpVidB" src="${tB.url}" controls preload="metadata"></video>
+            <div class="meta-line">${buildCardMetaHtml(tB)}</div>
+            ${buildCardRefsHtml(tB)}
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (take) {
+    const isPicked = rev.picked_take_id === take.take_id;
+    playerHtml = `
+      <div class="player-stage">
+        <video class="single-video" src="${take.url}" controls preload="metadata"></video>
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;">
+          <div class="meta-line">
+            ${provenancePillHtml(take)}
+            <span class="pill muted">${esc(take.profile || 'unknown')}</span>
+            <span class="pill muted">${esc(probeText(take))}</span>
+            ${take.seed != null ? `<span class="pill muted">Seed: ${take.seed}</span>` : ''}
+            ${take.elapsed_sec != null ? `<span class="pill muted">耗时: ${take.elapsed_sec}s</span>` : ''}
+          </div>
+          <button class="${isPicked ? 'active' : ''}" data-pick-btn="${esc(take.take_id)}" onclick="pickShotTake('${shot.shot_id}','${esc(take.take_id)}')">${isPicked ? '★ 已设为本镜定片' : '设为本镜定片'}</button>
+        </div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:6px;font-family:var(--mono);">${esc(take.rel_path)}</div>
+      </div>
+    `;
+  }
+
+  // Ground-truth bound assets for CURRENT take
+  const boundHtml = take ? (
+    take.bound_assets.length ? `
+      <div class="bound-grid">
+        ${take.bound_assets.map(a => `
+          <div class="bound-card">
+            ${a.url ? `<img src="${a.url}" onclick="openLightbox('${a.url}','${esc(a.slot + ' · ' + a.name + ' | ' + a.rel_path)}')" />`
+                    : `<div style="height:155px;display:grid;place-items:center;color:var(--red);">原图缺失</div>`}
+            <div class="bcap">
+              <strong>${esc(a.slot)}</strong>
+              <div>${esc(a.name)}</div>
+              <div style="color:var(--text-muted);font-size:10px;margin-top:2px;">${esc(a.rel_path)}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : `<div style="color:var(--text-dim);font-size:12px;">${esc(take.provenance_label)}</div>`
+  ) : '';
+
+  const takeRev = take ? getTakeReview(take.take_id) : { note: '' };
+
+  document.getElementById('drawerBody').innerHTML = `
+    ${playerHtml}
+
+    <div class="section-box">
+      <div class="section-title">
+        <span>导演审片结论与实时修改意见（${shot.shot_id}）</span>
+        <span class="save-indicator" id="save-shot-${shot.shot_id}">${rev.updated_at ? '上次保存 ' + rev.updated_at : '实时自动保存 · 零闪屏'}</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <button class="st-pass ${rev.status==='pass'?'active':''}" data-drawer-status="pass" onclick="setShotStatus('${shot.shot_id}','pass')">✓ 通过锁片</button>
+        <button class="st-rework ${rev.status==='rework'?'active':''}" data-drawer-status="rework" onclick="setShotStatus('${shot.shot_id}','rework')">✗ 需要修改/重拍</button>
+        <button class="st-hold ${rev.status==='hold'?'active':''}" data-drawer-status="hold" onclick="setShotStatus('${shot.shot_id}','hold')">? 待定商议</button>
+      </div>
+      <textarea class="drawer-textarea" id="drawer-note-${shot.shot_id}"
+        placeholder="在这里实时记录导演对 ${shot.shot_id} 的修改意见、剪辑裁切点或下轮重拍要求（停止输入 0.4 秒自动保存）..."
+        oninput="onShotNoteInput('${shot.shot_id}', this.value, 'drawer')">${esc(rev.note || '')}</textarea>
+      ${take ? `
+        <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-size:12px;color:var(--text-dim);">针对当前版本（${esc(take.label)}）的单独批注：</span>
+          <span class="save-indicator" id="save-take-${esc(take.take_id)}"></span>
+        </div>
+        <textarea class="drawer-textarea" style="min-height:56px;margin-top:4px;"
+          placeholder="记录这条具体版本的穿帮秒数、优点或问题..."
+          oninput="onTakeNoteInput('${esc(take.take_id)}', this.value)">${esc(takeRev.note || '')}</textarea>
+      ` : ''}
+    </div>
+
+    <div class="section-box">
+      <div class="section-title">
+        <span>全部真实版本切换（${shot.takes.length} 条）</span>
+        <span style="font-size:11px;color:var(--text-dim);">点任意版本切换下方真实绑定与提示词</span>
+      </div>
+      <div class="takes-list">
+        ${shot.takes.map(t => `
+          <div class="take-row ${take && t.take_id === take.take_id ? 'active' : ''}" onclick="selectDrawerTake('${shot.shot_id}','${esc(t.take_id)}')">
+            <div style="min-width:0;">
+              <div style="font-weight:600;">${esc(t.label)} ${rev.picked_take_id===t.take_id ? '<span class="pill ok">★ 已选定片</span>' : ''}</div>
+              <div style="font-size:11px;color:var(--text-dim);margin-top:2px;">${esc(probeText(t))} · 实绑 ${t.bound_assets.length} 图 · ${esc(t.finished_at || '')}</div>
+            </div>
+            <div>${provenancePillHtml(t)}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="section-box">
+      <div class="section-title">
+        <span>当前版本实际绑定的参考素材（100% 真实溯源 · 共 ${take ? take.bound_assets.length : 0} 项）</span>
+        <span style="font-size:11px;color:var(--text-dim);">${take ? esc(take.provenance_label) : ''}</span>
+      </div>
+      ${boundHtml}
+    </div>
+
+    ${take && take.prompt_zh ? `
+      <div class="section-box">
+        <div class="section-title">
+          <span>当前版本实际送模提示词全文</span>
+          <button onclick="copyPromptText(this)">复制提示词</button>
+        </div>
+        <div class="prompt-pre" id="drawerPromptPre">${esc(take.prompt_zh)}</div>
+      </div>
+    ` : ''}
+
+    ${shot.winner_note ? `
+      <div class="section-box">
+        <div class="section-title"><span>自动质检优选记录（WINNER.txt）</span></div>
+        <div class="prompt-pre" style="max-height:180px;">${esc(shot.winner_note)}</div>
+      </div>
+    ` : ''}
+  `;
+}
+
+function copyPromptText(btn) {
+  const el = document.getElementById('drawerPromptPre');
+  if (!el) return;
+  navigator.clipboard.writeText(el.textContent).then(() => {
+    const old = btn.textContent;
+    btn.textContent = '已复制 ✓';
+    setTimeout(() => btn.textContent = old, 1400);
+  });
+}
+
+/* Assets View */
+function setAssetFilter(f) {
+  STATE.assetFilter = f;
+  document.querySelectorAll('#assetFilters button').forEach(b => b.classList.toggle('active', b.dataset.af === f));
+  renderAssetsView();
+}
+
+function renderAssetsView() {
+  STATE.assetsRendered = true;
+  const wrap = document.getElementById('assetsWrap');
+  const q = (document.getElementById('assetSearch').value || '').trim().toLowerCase();
+  const assets = (STATE.project?.assets || []).filter(a => {
+    if (STATE.assetFilter === 'used' && !a.used_by.length) return false;
+    if (STATE.assetFilter === 'unused' && a.used_by.length) return false;
+    if (STATE.assetFilter === 'generated' && !a.group.startsWith('generated')) return false;
+    if (STATE.assetFilter === 'characters' && !a.group.startsWith('characters')) return false;
+    if (STATE.assetFilter === 'scenes' && a.group !== 'scenes') return false;
+    if (STATE.assetFilter === 'voices' && a.group !== 'voices') return false;
+    if (q) {
+      const hay = (a.name + ' ' + a.rel_path + ' ' + a.used_by.map(u => u.shot_id + ' ' + u.take_label).join(' ')).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const groups = new Map();
+  for (const a of assets) {
+    if (!groups.has(a.group)) groups.set(a.group, { label: a.group_label, items: [] });
+    groups.get(a.group).items.push(a);
+  }
+
+  let html = '';
+  for (const [gkey, g] of groups.entries()) {
+    html += `<div class="section-h"><span>${esc(g.label)}</span><span class="pill muted">${g.items.length} 项</span></div>`;
+    if (gkey === 'voices') {
+      html += `<div class="asset-grid" style="grid-template-columns:repeat(auto-fill,minmax(290px,1fr));">` + g.items.map(a => `
+        <div class="asset-tile" style="padding:10px;">
+          <div class="asset-name" style="margin-bottom:6px;">${esc(a.name)}</div>
+          <audio src="${a.url}" controls preload="none" style="width:100%;height:34px;"></audio>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">${esc(a.rel_path)} · ${a.size_kb} KB</div>
+        </div>
+      `).join('') + `</div>`;
+    } else {
+      html += `<div class="asset-grid">` + g.items.map(a => {
+        const uniqShots = [];
+        const seen = new Set();
+        for (const u of a.used_by) {
+          const k = u.shot_id + '|' + u.take_id;
+          if (!seen.has(k)) { seen.add(k); uniqShots.push(u); }
+        }
+        return `
+          <div class="asset-tile">
+            <div class="asset-thumb">
+              <img src="${a.url}" loading="lazy" onclick="openLightbox('${a.url}','${esc(a.name + ' | ' + a.rel_path)}')" />
+            </div>
+            <div class="asset-meta">
+              <div class="asset-name">${esc(a.name)}</div>
+              <div style="font-size:10.5px;color:var(--text-muted);">${a.size_kb} KB · ${uniqShots.length ? `实际被 ${uniqShots.length} 条成片绑定` : '暂未被成片绑定'}</div>
+              ${uniqShots.length ? `
+                <div class="usage-tags">
+                  ${uniqShots.slice(0, 8).map(u => `<span class="usage-tag" title="${esc(u.take_label + ' · ' + u.slot)}" onclick="jumpToShotTake('${u.shot_id}','${esc(u.take_id)}')">${u.shot_id}</span>`).join('')}
+                  ${uniqShots.length > 8 ? `<span class="pill muted">+${uniqShots.length - 8}</span>` : ''}
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        `;
+      }).join('') + `</div>`;
+    }
+  }
+  wrap.innerHTML = html || '<div style="color:var(--text-muted);padding:40px;text-align:center;">没有匹配的资产</div>';
+}
+
+function jumpToShotTake(sid, tid) {
+  switchTab('storyboard');
+  STATE.selectedTakeByShot[sid] = tid;
+  switchCardTake(sid, tid);
+  openDrawer(sid, false);
+}
+
+/* Infinite Canvas View */
+let cScale = 0.62, cX = 24, cY = 24, cPanning = false, cStartX = 0, cStartY = 0;
+function applyCanvas() {
+  document.getElementById('canvasStage').style.transform = `translate(${cX}px, ${cY}px) scale(${cScale})`;
+}
+function zoomCanvas(f) { cScale = Math.max(0.2, Math.min(1.8, cScale * f)); applyCanvas(); }
+function resetCanvas() { cScale = 0.62; cX = 24; cY = 24; applyCanvas(); }
+function buildCanvasView() {
+  STATE.canvasBuilt = true;
+  const stage = document.getElementById('canvasStage');
+  stage.innerHTML = (STATE.project?.shots || []).map(s => {
+    const rev = getShotReview(s.shot_id);
+    const take = getActiveTake(s);
+    return `
+      <div class="card" style="cursor:pointer;" onclick="openDrawer('${s.shot_id}', false)">
+        <div class="card-head">
+          <div><div class="card-title">${s.shot_id} · ${esc(s.title)}</div><div class="card-sub">${s.takes.length} 版本</div></div>
+          <div>${statusPillHtml(rev.status)}</div>
+        </div>
+        <div class="video-box" style="height:220px;">
+          ${take ? `<video src="${take.url}" preload="metadata" muted loop onmouseenter="this.play()" onmouseleave="this.pause()"></video>` : ''}
+        </div>
+        <div style="padding:8px 10px;font-size:11px;color:var(--text-dim);">
+          ${take ? esc(take.label) : '无片'} · 实绑 ${take ? take.bound_assets.length : 0} 图
+        </div>
+      </div>
+    `;
+  }).join('');
+  applyCanvas();
+  const shell = document.getElementById('canvasShell');
+  shell.onmousedown = e => { if (e.target.closest('.card,button')) return; cPanning = true; cStartX = e.clientX - cX; cStartY = e.clientY - cY; shell.classList.add('panning'); };
+  window.addEventListener('mousemove', e => { if (!cPanning) return; cX = e.clientX - cStartX; cY = e.clientY - cStartY; applyCanvas(); });
+  window.addEventListener('mouseup', () => { cPanning = false; shell.classList.remove('panning'); });
+  shell.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = shell.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    const f = e.deltaY < 0 ? 1.1 : 0.9;
+    const ns = Math.max(0.2, Math.min(1.8, cScale * f));
+    cX = mx - (mx - cX) * (ns / cScale);
+    cY = my - (my - cY) * (ns / cScale);
+    cScale = ns;
+    applyCanvas();
+  }, { passive: false });
+}
+
+/* Tabs & Lightbox & Deliverable Modal */
+function switchTab(tab) {
+  document.querySelectorAll('.nav-tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
+  if (tab === 'assets' && !STATE.assetsRendered) renderAssetsView();
+  if (tab === 'canvas' && !STATE.canvasBuilt) buildCanvasView();
+}
+
+function openLightbox(url, cap) {
+  document.getElementById('lbImg').src = url;
+  document.getElementById('lbCap').textContent = cap || '';
+  document.getElementById('lightbox').classList.add('open');
+}
+function closeLightbox() {
+  document.getElementById('lightbox').classList.remove('open');
+}
+
+function openDeliverablePlayer(url, name) {
+  STATE.drawerShotId = null;
+  document.getElementById('drawerTitle').textContent = '🎬 ' + name;
+  document.getElementById('drawerSub').textContent = '全片串联无声审片样片';
+  document.getElementById('btnCompare').style.display = 'none';
+  document.getElementById('drawerBody').innerHTML = `
+    <div class="player-stage">
+      <video class="single-video" style="max-height:76vh;" src="${url}" controls autoplay playsinline></video>
+    </div>
+  `;
+  document.getElementById('drawerBackdrop').classList.add('open');
+}
+
+async function loadData(rescan = false) {
+  const url = rescan ? '/api/data?rescan=1' : '/api/data';
+  const r = await fetch(url);
+  const d = await r.json();
+  STATE.project = d.project;
+  STATE.reviews = d.reviews || { shots: {}, takes: {} };
+  const st = d.project.stats;
+  document.getElementById('boardTitle').textContent = d.project.board_name;
+  document.getElementById('boardSub').textContent =
+    `真实扫描：${st.shots_with_takes}/${st.total_shots} 镜 · ${st.total_takes} 条成片（${st.verified_takes} 条绑定验真）· ${st.total_assets} 项资产 · 扫描于 ${d.project.scanned_at}`;
+  updateTopStats();
+  renderDeliverables();
+  renderStoryboard();
+  STATE.assetsRendered = false;
+  STATE.canvasBuilt = false;
+  if (document.getElementById('view-assets').classList.contains('active')) renderAssetsView();
+  if (document.getElementById('view-canvas').classList.contains('active')) buildCanvasView();
+}
+
+async function manualRescan() {
+  document.getElementById('boardSub').textContent = '正在重新扫描磁盘真实成片与资产...';
+  await loadData(true);
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    if (document.getElementById('lightbox').classList.contains('open')) closeLightbox();
+    else if (document.getElementById('drawerBackdrop').classList.contains('open')) closeDrawer();
+  }
+});
+
+loadData(false);
+</script>
+</body>
+</html>

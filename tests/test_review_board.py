@@ -1,0 +1,131 @@
+"""Unit and HTTP integration tests for AIGC Director Review Board."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+BOARD_ROOT = Path(__file__).resolve().parents[1]
+if str(BOARD_ROOT) not in sys.path:
+    sys.path.insert(0, str(BOARD_ROOT))
+
+import scanner
+import server
+
+
+class ReviewBoardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_load_config_falls_back_to_example(self) -> None:
+        missing_cfg = self.tmp_dir / "missing_config.json"
+        with mock.patch.object(scanner, "CONFIG_PATH", missing_cfg):
+            cfg = scanner.load_config()
+        self.assertEqual(cfg["project_id"], "demo-project")
+        self.assertEqual(len(scanner.get_shot_catalog(cfg)), 3)
+
+    def test_scan_project_resolves_demo_receipts_and_assets(self) -> None:
+        probe_cache = self.tmp_dir / "probe_cache.json"
+        with mock.patch.object(scanner, "PROBE_CACHE_PATH", probe_cache):
+            payload, media_map = scanner.scan_project()
+
+        self.assertEqual(payload["project_id"], "demo-project")
+        self.assertEqual(payload["stats"]["total_shots"], 3)
+        self.assertEqual(payload["stats"]["shots_with_takes"], 2)
+        self.assertEqual(payload["stats"]["total_takes"], 2)
+        self.assertEqual(payload["stats"]["verified_takes"], 2)
+        self.assertGreaterEqual(payload["stats"]["total_assets"], 2)
+        self.assertTrue(probe_cache.is_file())
+
+        s01 = next(s for s in payload["shots"] if s["shot_id"] == "S01")
+        self.assertEqual(len(s01["takes"]), 1)
+        take = s01["takes"][0]
+        self.assertEqual(take["provenance"], "receipt_verified")
+        self.assertEqual(len(take["bound_assets"]), 1)
+        self.assertTrue(take["bound_assets"][0]["exists"])
+        self.assertIn(take["bound_assets"][0]["token"], media_map)
+
+    def test_http_server_endpoints_range_and_persistence(self) -> None:
+        probe_cache = self.tmp_dir / "probe_cache.json"
+        state_file = self.tmp_dir / "review_state.json"
+
+        with (
+            mock.patch.object(scanner, "PROBE_CACHE_PATH", probe_cache),
+            mock.patch.object(server, "STATE_PATH", state_file),
+        ):
+            server.refresh_scan()
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), server.ReviewHandler)
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with urllib.request.urlopen(f"{base}/") as resp:
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode("utf-8")
+                    self.assertIn("AIGC Director Review Board", html)
+
+                with urllib.request.urlopen(f"{base}/api/health") as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["ok"])
+
+                with urllib.request.urlopen(f"{base}/api/data") as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    shots = data["project"]["shots"]
+                    self.assertEqual(len(shots), 3)
+                    s01_take = shots[0]["takes"][0]
+                    media_url = s01_take["url"]
+
+                # Range streaming check (HTTP 206 Partial Content)
+                req = urllib.request.Request(f"{base}{media_url}", headers={"Range": "bytes=0-3"})
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(len(resp.read()), 4)
+
+                # Persist shot review
+                payload = json.dumps({
+                    "scope": "shot",
+                    "shot_id": "S01",
+                    "status": "pass",
+                    "picked_take_id": s01_take["take_id"],
+                    "note": "Lighting matches reference frame",
+                }).encode("utf-8")
+                post_req = urllib.request.Request(
+                    f"{base}/api/review",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(post_req) as resp:
+                    saved = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(saved["ok"])
+                    self.assertEqual(saved["record"]["status"], "pass")
+
+                persisted = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(persisted["shots"]["S01"]["status"], "pass")
+
+                with urllib.request.urlopen(f"{base}/api/export?fmt=json") as resp:
+                    exported = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(len(exported), 3)
+                    self.assertEqual(exported[0]["status"], "pass")
+
+                with urllib.request.urlopen(f"{base}/api/export?fmt=csv") as resp:
+                    csv_bytes = resp.read()
+                    self.assertIn(b"S01", csv_bytes)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

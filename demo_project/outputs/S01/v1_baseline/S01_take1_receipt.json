@@ -1,0 +1,16 @@
+{
+  "profile": "local_cobijada_768p",
+  "prompt_zh": "Wide establishing courtyard shot at golden hour, warm volumetric light, gentle camera push-in.",
+  "seed": 102401,
+  "frames": 56,
+  "elapsed_sec": 38.4,
+  "finished_at": "2026-11-30 10:00:00",
+  "compile_hash": "demo_s01_hash_01",
+  "input_files": [
+    {
+      "slot": "First Frame",
+      "source_path": "assets/scenes/S01_scene.png",
+      "sha256": "2a5cd194faf57298efd744dcd9ef33edd96869e3b32fccb2d4172c9f11288af0"
+    }
+  ]
+}

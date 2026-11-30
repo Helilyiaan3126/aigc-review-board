@@ -1,0 +1,16 @@
+{
+  "profile": "cloud_u32_1080p",
+  "prompt_zh": "Medium close-up turning toward warm rim light, soft depth of field, subtle film grain.",
+  "seed": 102402,
+  "frames": 90,
+  "elapsed_sec": 62.1,
+  "finished_at": "2026-11-30 10:05:00",
+  "compile_hash": "demo_s02_hash_02",
+  "input_files": [
+    {
+      "slot": "Keyframe",
+      "source_path": "assets/generated/S02_keyframe.png",
+      "sha256": "2c702b042a3b2e478d52b4d81d782b07c8eaafa7eedf3c0e24b1e370f183399b"
+    }
+  ]
+}

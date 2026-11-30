@@ -1,0 +1,14 @@
+{
+  "board_name": "AIGC Director Review Board · Demo",
+  "host": "127.0.0.1",
+  "port": 8197,
+  "project_id": "demo-project",
+  "project_root": "./demo_project",
+  "comfy_input_root": "./demo_project/assets",
+  "shot_catalog": [
+    ["S01", "Opening Establishing Shot", "00:00.0–00:02.0"],
+    ["S02", "Character Close-Up", "00:02.0–00:04.5"],
+    ["S03", "Finale Pull-Back", "00:04.5–00:07.0"]
+  ],
+  "legacy_workflow_map": {}
+}
