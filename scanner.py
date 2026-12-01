@@ -25,6 +25,8 @@ PROBE_CACHE_PATH = BOARD_ROOT / "data" / "probe_cache.json"
 FFPROBE = shutil.which("ffprobe")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv"}
+ALLOWED_ASSET_EXTS = IMAGE_EXTS | AUDIO_EXTS | VIDEO_EXTS
 
 DEFAULT_SHOT_CATALOG: list[tuple[str, str, str]] = [
     ("S01", "Opening Establishing Shot", "00:00.0–00:02.0"),
@@ -33,16 +35,41 @@ DEFAULT_SHOT_CATALOG: list[tuple[str, str, str]] = [
 ]
 
 
-def load_config() -> dict[str, Any]:
-    cfg_path = CONFIG_PATH if CONFIG_PATH.is_file() else EXAMPLE_CONFIG_PATH
-    return json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+def resolve_config_path(config_path: Path | str | None = None) -> Path:
+    if config_path is not None:
+        return Path(config_path).expanduser().resolve()
+    return CONFIG_PATH if CONFIG_PATH.is_file() else EXAMPLE_CONFIG_PATH
 
 
-def _resolve_cfg_path(raw: str | None) -> Path | None:
+def load_config(config_path: Path | str | None = None) -> dict[str, Any]:
+    cfg_path = resolve_config_path(config_path)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Config must be a JSON object: {cfg_path}")
+    return cfg
+
+
+def _resolve_cfg_path(raw: str | None, base_dir: Path = BOARD_ROOT) -> Path | None:
     if not raw:
         return None
-    p = Path(raw)
-    return p if p.is_absolute() else (BOARD_ROOT / p).resolve()
+    p = Path(raw).expanduser()
+    return p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+
+
+def _safe_resolve(candidate: Path) -> Path | None:
+    if "\x00" in str(candidate):
+        return None
+    try:
+        return candidate.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _is_within_roots(candidate: Path, allowed_roots: list[Path]) -> bool:
+    resolved = _safe_resolve(candidate)
+    if resolved is None:
+        return False
+    return any(resolved.is_relative_to(root) for root in allowed_roots)
 
 
 def get_shot_catalog(cfg: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -83,7 +110,9 @@ def _content_fingerprint(path: Path) -> str:
 def _load_probe_cache() -> dict[str, Any]:
     if PROBE_CACHE_PATH.is_file():
         try:
-            return json.loads(PROBE_CACHE_PATH.read_text(encoding="utf-8"))
+            loaded = json.loads(PROBE_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
         except Exception:
             pass
     return {}
@@ -173,8 +202,13 @@ def _resolve_legacy_image(raw_name: str, img_idx: dict[str, Path]) -> Path | Non
     return None
 
 
-def _parse_legacy_workflow(wf_path: Path, img_idx: dict[str, Path]) -> dict[str, Any]:
-    g = json.loads(wf_path.read_text(encoding="utf-8-sig"))
+def _parse_legacy_workflow(wf_path: Path, img_idx: dict[str, Path]) -> dict[str, Any] | None:
+    try:
+        g = json.loads(wf_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(g, dict):
+        return None
     prompt_zh = ""
     width = height = frames = seed = None
     profile_hint = "legacy_h3"
@@ -185,7 +219,9 @@ def _parse_legacy_workflow(wf_path: Path, img_idx: dict[str, Path]) -> dict[str,
         if not isinstance(node, dict):
             continue
         ct = node.get("class_type", "")
-        inp = node.get("inputs") or {}
+        inp = node.get("inputs")
+        if not isinstance(inp, dict):
+            inp = {}
         if ct in ("MiniMaxH3ReferenceToVideo", "MiniMaxH3ImageToVideo"):
             prompt_zh = str(inp.get("prompt") or "")
             width = inp.get("width")
@@ -202,8 +238,9 @@ def _parse_legacy_workflow(wf_path: Path, img_idx: dict[str, Path]) -> dict[str,
                 link = inp.get(sk)
                 if isinstance(link, list) and link:
                     ref_nid = str(link[0])
-                    ref_node = g.get(ref_nid) or {}
-                    raw_img = str((ref_node.get("inputs") or {}).get("image") or "")
+                    ref_node = g.get(ref_nid)
+                    ref_inputs = ref_node.get("inputs") if isinstance(ref_node, dict) else None
+                    raw_img = str((ref_inputs or {}).get("image") or "") if isinstance(ref_inputs, dict) else ""
                     if raw_img:
                         resolved = _resolve_legacy_image(raw_img, img_idx)
                         slot_lbl = f"图{idx_s + 1} ({sk.split('.')[-1]})"
@@ -258,23 +295,33 @@ def _classify_take_label(rel: Path, is_winner: bool) -> tuple[str, str, int]:
     return "other", f"{sub}/{name}", 55
 
 
-def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
+def scan_project(config_path: Path | str | None = None) -> tuple[dict[str, Any], dict[str, Path]]:
     """Scan project assets and video takes. Returns (payload, media_whitelist_map)."""
-    cfg = load_config()
-    proj_root = _resolve_cfg_path(cfg.get("project_root")) or (BOARD_ROOT / "demo_project")
-    grave_tv2 = _resolve_cfg_path(cfg.get("legacy_graveyard_tv2"))
-    comfy_input = _resolve_cfg_path(cfg.get("comfy_input_root"))
-    legacy_workflow_map: dict[str, str] = cfg.get("legacy_workflow_map") or {}
+    cfg_file = resolve_config_path(config_path)
+    cfg = load_config(cfg_file)
+    cfg_base = cfg_file.parent
+    proj_root = _resolve_cfg_path(cfg.get("project_root"), cfg_base) or (BOARD_ROOT / "demo_project").resolve()
+    grave_tv2 = _resolve_cfg_path(cfg.get("legacy_graveyard_tv2"), cfg_base)
+    comfy_input = _resolve_cfg_path(cfg.get("comfy_input_root"), cfg_base)
+    raw_legacy_map = cfg.get("legacy_workflow_map")
+    legacy_workflow_map: dict[str, str] = raw_legacy_map if isinstance(raw_legacy_map, dict) else {}
     shot_catalog = get_shot_catalog(cfg)
     out_root = proj_root / "outputs"
     assets_root = proj_root / "assets"
+
+    allowed_asset_roots: list[Path] = [proj_root]
+    if comfy_input is not None:
+        allowed_asset_roots.append(comfy_input)
+    if grave_tv2 is not None:
+        allowed_asset_roots.append(grave_tv2)
 
     cache = _load_probe_cache()
     media_map: dict[str, Path] = {}
 
     def register_media(p: Path) -> str:
-        tok = _file_token(p)
-        media_map[tok] = p.resolve()
+        resolved = p.resolve()
+        tok = _file_token(resolved)
+        media_map[tok] = resolved
         return tok
 
     # 1. Scan all project assets under <project_root>/assets
@@ -291,23 +338,24 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         if not folder.is_dir():
             continue
         for p in sorted(folder.iterdir()):
-            if not p.is_file():
+            if not p.is_file() or not _is_within_roots(p, [proj_root]):
                 continue
             ext = p.suffix.lower()
             if mtype == "image" and ext not in IMAGE_EXTS:
                 continue
             if mtype == "audio" and ext not in AUDIO_EXTS:
                 continue
-            tok = register_media(p)
-            st = p.stat()
+            p_res = p.resolve()
+            tok = register_media(p_res)
+            st = p_res.stat()
             assets_by_token[tok] = {
                 "token": tok,
-                "name": p.name,
+                "name": p_res.name,
                 "group": gkey,
                 "group_label": glabel,
                 "media_type": mtype,
-                "rel_path": str(p.relative_to(proj_root)),
-                "abs_path": str(p.resolve()),
+                "rel_path": str(p_res.relative_to(proj_root)),
+                "abs_path": str(p_res),
                 "url": f"/api/media/{tok}",
                 "size_kb": round(st.st_size / 1024, 1),
                 "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
@@ -317,21 +365,22 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     legacy_img_idx = _build_legacy_image_index(proj_root, grave_tv2, comfy_input)
 
     def ensure_asset_entry(p: Path, fallback_group: str = "legacy_verified_refs") -> dict[str, Any]:
-        tok = register_media(p)
+        p_res = p.resolve()
+        tok = register_media(p_res)
         if tok not in assets_by_token:
-            st = p.stat()
+            st = p_res.stat()
             try:
-                rel = str(p.relative_to(proj_root))
+                rel = str(p_res.relative_to(proj_root))
             except ValueError:
-                rel = f"[历史溯源原图] {p.name}"
+                rel = f"[历史溯源原图] {p_res.name}"
             assets_by_token[tok] = {
                 "token": tok,
-                "name": p.name,
+                "name": p_res.name,
                 "group": fallback_group,
                 "group_label": "历史定片实际绑定原图（墓碑/Input溯源）",
                 "media_type": "image",
                 "rel_path": rel,
-                "abs_path": str(p.resolve()),
+                "abs_path": str(p_res),
                 "url": f"/api/media/{tok}",
                 "size_kb": round(st.st_size / 1024, 1),
                 "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
@@ -344,7 +393,7 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     for sid, title, tspan in shot_catalog:
         winner_note = ""
         wtxt = out_root / sid / "WINNER.txt"
-        if wtxt.is_file():
+        if wtxt.is_file() and _is_within_roots(wtxt, [proj_root]):
             winner_note = wtxt.read_text(encoding="utf-8", errors="replace").strip()
         shots[sid] = {
             "shot_id": sid,
@@ -358,13 +407,16 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     top_winner_fp: dict[str, str] = {}
     for sid in shots:
         top_mp4 = out_root / sid / f"{sid}.mp4"
-        if top_mp4.is_file():
+        if _is_within_roots(top_mp4, [proj_root]) and top_mp4.is_file():
             top_winner_fp[sid] = _content_fingerprint(top_mp4)
 
     deliverables: list[dict[str, Any]] = []
 
     # 3. Scan every mp4 under outputs/
-    all_mp4s = sorted(out_root.rglob("*.mp4"))
+    all_mp4s = [
+        p for p in sorted(out_root.rglob("*.mp4"))
+        if p.is_file() and _is_within_roots(p, [proj_root])
+    ] if out_root.is_dir() else []
     # Track matched subfolder takes so we know whether top-level Sxx/Sxx.mp4 was already merged
     matched_winner_sids: set[str] = set()
     # First pass: collect non-top-level or non-duplicate takes
@@ -393,7 +445,7 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         if top in shots:
             target_sids = [top]
         elif "S18-S20" in mp4.name:
-            target_sids = ["S18", "S19", "S20"]
+            target_sids = [sid for sid in ("S18", "S19", "S20") if sid in shots]
         else:
             m = re.search(r"(S\d{2})", mp4.name)
             if m and m.group(1) in shots:
@@ -428,76 +480,123 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         compile_hash = ""
         bound_assets: list[dict[str, Any]] = []
 
-        if rcpt_path.is_file():
-            rcpt = json.loads(rcpt_path.read_text(encoding="utf-8-sig"))
-            provenance = "receipt_verified"
-            provenance_label = "实测回执验真 (receipt.json)"
-            profile = str(rcpt.get("profile") or "")
-            prompt_zh = str(rcpt.get("prompt_zh") or "")
-            seed = rcpt.get("seed")
-            frames = rcpt.get("frames")
-            elapsed_sec = rcpt.get("elapsed_sec")
-            finished_at = rcpt.get("finished_at")
-            compile_hash = str(rcpt.get("compile_hash") or "")
-            for item in rcpt.get("input_files") or []:
-                raw_src = str(item["source_path"])
-                src = Path(raw_src)
-                if not src.is_absolute():
-                    src = (proj_root / src).resolve()
-                if src.is_file():
-                    a = ensure_asset_entry(src)
-                    bound_assets.append({
-                        "slot": item.get("slot") or "参考图",
-                        "token": a["token"],
-                        "name": a["name"],
-                        "rel_path": a["rel_path"],
-                        "url": a["url"],
-                        "sha256": item.get("sha256") or "",
-                        "exists": True,
-                    })
-                else:
-                    bound_assets.append({
-                        "slot": item.get("slot") or "参考图",
-                        "token": None,
-                        "name": src.name,
-                        "rel_path": raw_src,
-                        "url": "",
-                        "sha256": item.get("sha256") or "",
-                        "exists": False,
-                    })
-        elif grave_tv2 is not None and mp4.name in legacy_workflow_map:
-            wf_path = grave_tv2 / legacy_workflow_map[mp4.name]
-            if wf_path.is_file():
-                lw = _parse_legacy_workflow(wf_path, legacy_img_idx)
-                provenance = "legacy_workflow_verified"
-                provenance_label = f"历史工作流验真 ({wf_path.name})"
-                profile = lw["profile"]
-                prompt_zh = lw["prompt_zh"]
-                seed = lw["seed"]
-                frames = lw["frames"]
-                for ritem in lw["refs"]:
-                    rp = ritem["resolved_path"]
-                    if rp and rp.is_file():
-                        a = ensure_asset_entry(rp)
+        if rcpt_path.is_file() and _is_within_roots(rcpt_path, [proj_root]):
+            rcpt: dict[str, Any] | None = None
+            try:
+                parsed_rcpt = json.loads(rcpt_path.read_text(encoding="utf-8-sig"))
+                if isinstance(parsed_rcpt, dict):
+                    rcpt = parsed_rcpt
+            except (OSError, json.JSONDecodeError, ValueError):
+                rcpt = None
+
+            if rcpt is None:
+                provenance = "receipt_invalid"
+                provenance_label = f"回执解析失败 ({rcpt_path.name})"
+            else:
+                provenance = "receipt_verified"
+                provenance_label = "实测回执验真 (receipt.json)"
+                profile = str(rcpt.get("profile") or "")
+                prompt_zh = str(rcpt.get("prompt_zh") or "")
+                seed = rcpt.get("seed")
+                frames = rcpt.get("frames")
+                elapsed_sec = rcpt.get("elapsed_sec")
+                finished_at = rcpt.get("finished_at")
+                compile_hash = str(rcpt.get("compile_hash") or "")
+                raw_inputs = rcpt.get("input_files")
+                for item in raw_inputs if isinstance(raw_inputs, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_src = str(item.get("source_path") or "").strip()
+                    if not raw_src:
+                        continue
+                    slot_label = str(item.get("slot") or "参考图")
+                    sha_val = str(item.get("sha256") or "")
+                    src_raw = Path(raw_src)
+                    is_abs = src_raw.is_absolute()
+                    src = _safe_resolve(src_raw if is_abs else (proj_root / src_raw))
+                    roots_to_check = allowed_asset_roots if is_abs else [proj_root]
+                    if src is None or not any(src.is_relative_to(root) for root in roots_to_check):
                         bound_assets.append({
-                            "slot": ritem["slot"],
+                            "slot": slot_label,
+                            "token": None,
+                            "name": src_raw.name or raw_src,
+                            "rel_path": "[blocked: outside project root]",
+                            "url": "",
+                            "sha256": sha_val,
+                            "exists": False,
+                            "blocked": True,
+                        })
+                        continue
+                    if src.suffix.lower() not in ALLOWED_ASSET_EXTS:
+                        bound_assets.append({
+                            "slot": slot_label,
+                            "token": None,
+                            "name": src.name,
+                            "rel_path": "[blocked: unsupported media type]",
+                            "url": "",
+                            "sha256": sha_val,
+                            "exists": False,
+                            "blocked": True,
+                        })
+                        continue
+                    if src.is_file():
+                        a = ensure_asset_entry(src)
+                        bound_assets.append({
+                            "slot": slot_label,
                             "token": a["token"],
                             "name": a["name"],
                             "rel_path": a["rel_path"],
                             "url": a["url"],
-                            "sha256": "",
+                            "sha256": sha_val,
                             "exists": True,
                         })
                     else:
                         bound_assets.append({
-                            "slot": ritem["slot"],
+                            "slot": slot_label,
                             "token": None,
-                            "name": ritem["raw_name"],
-                            "rel_path": f"[未找到原图] {ritem['raw_name']}",
+                            "name": src.name,
+                            "rel_path": raw_src,
                             "url": "",
-                            "sha256": "",
+                            "sha256": sha_val,
                             "exists": False,
                         })
+        elif grave_tv2 is not None and mp4.name in legacy_workflow_map:
+            wf_path = _safe_resolve(grave_tv2 / str(legacy_workflow_map[mp4.name]))
+            if wf_path is not None and _is_within_roots(wf_path, [grave_tv2]) and wf_path.is_file():
+                lw = _parse_legacy_workflow(wf_path, legacy_img_idx)
+                if lw is None:
+                    provenance = "receipt_invalid"
+                    provenance_label = f"历史工作流解析失败 ({wf_path.name})"
+                else:
+                    provenance = "legacy_workflow_verified"
+                    provenance_label = f"历史工作流验真 ({wf_path.name})"
+                    profile = lw["profile"]
+                    prompt_zh = lw["prompt_zh"]
+                    seed = lw["seed"]
+                    frames = lw["frames"]
+                    for ritem in lw["refs"]:
+                        rp = ritem["resolved_path"]
+                        if rp and rp.is_file() and _is_within_roots(rp, allowed_asset_roots):
+                            a = ensure_asset_entry(rp)
+                            bound_assets.append({
+                                "slot": ritem["slot"],
+                                "token": a["token"],
+                                "name": a["name"],
+                                "rel_path": a["rel_path"],
+                                "url": a["url"],
+                                "sha256": "",
+                                "exists": True,
+                            })
+                        else:
+                            bound_assets.append({
+                                "slot": ritem["slot"],
+                                "token": None,
+                                "name": ritem["raw_name"],
+                                "rel_path": f"[未找到原图] {ritem['raw_name']}",
+                                "url": "",
+                                "sha256": "",
+                                "exists": False,
+                            })
         elif "sd25" in mp4.name.lower():
             provenance = "external_sd25"
             provenance_label = "Seedance 2.5 云端生成（无本地 ComfyUI 节点绑定，绝不伪造参考图）"
@@ -506,7 +605,6 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         tok = register_media(mp4)
         pm = probe_media(mp4, cache)
         group_tag, label, prio = _classify_take_label(rel, is_winner)
-        take_id = f"{target_sids[0]}_{tok[:8]}"
 
         for sid in target_sids:
             t_id = f"{sid}_{tok[:8]}"
@@ -554,9 +652,9 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     _save_probe_cache(cache)
 
     payload = {
-        "board_name": cfg["board_name"],
-        "project_id": cfg["project_id"],
-        "project_root": cfg["project_root"],
+        "board_name": cfg.get("board_name") or "AIGC Director Review Board",
+        "project_id": cfg.get("project_id") or proj_root.name,
+        "project_root": cfg.get("project_root") or str(proj_root),
         "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "stats": {
             "total_shots": len(shot_list),
