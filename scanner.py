@@ -25,6 +25,8 @@ PROBE_CACHE_PATH = BOARD_ROOT / "data" / "probe_cache.json"
 FFPROBE = shutil.which("ffprobe")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv"}
+ALLOWED_ASSET_EXTS = IMAGE_EXTS | AUDIO_EXTS | VIDEO_EXTS
 
 DEFAULT_SHOT_CATALOG: list[tuple[str, str, str]] = [
     ("S01", "Opening Establishing Shot", "00:00.0–00:02.0"),
@@ -54,10 +56,18 @@ def _resolve_cfg_path(raw: str | None, base_dir: Path = BOARD_ROOT) -> Path | No
     return p.resolve() if p.is_absolute() else (base_dir / p).resolve()
 
 
-def _is_within_roots(candidate: Path, allowed_roots: list[Path]) -> bool:
+def _safe_resolve(candidate: Path) -> Path | None:
+    if "\x00" in str(candidate):
+        return None
     try:
-        resolved = candidate.resolve()
-    except OSError:
+        return candidate.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _is_within_roots(candidate: Path, allowed_roots: list[Path]) -> bool:
+    resolved = _safe_resolve(candidate)
+    if resolved is None:
         return False
     return any(resolved.is_relative_to(root) for root in allowed_roots)
 
@@ -397,7 +407,7 @@ def scan_project(config_path: Path | str | None = None) -> tuple[dict[str, Any],
     top_winner_fp: dict[str, str] = {}
     for sid in shots:
         top_mp4 = out_root / sid / f"{sid}.mp4"
-        if top_mp4.is_file():
+        if _is_within_roots(top_mp4, [proj_root]) and top_mp4.is_file():
             top_winner_fp[sid] = _content_fingerprint(top_mp4)
 
     deliverables: list[dict[str, Any]] = []
@@ -503,14 +513,26 @@ def scan_project(config_path: Path | str | None = None) -> tuple[dict[str, Any],
                     sha_val = str(item.get("sha256") or "")
                     src_raw = Path(raw_src)
                     is_abs = src_raw.is_absolute()
-                    src = src_raw.resolve() if is_abs else (proj_root / src_raw).resolve()
+                    src = _safe_resolve(src_raw if is_abs else (proj_root / src_raw))
                     roots_to_check = allowed_asset_roots if is_abs else [proj_root]
-                    if not _is_within_roots(src, roots_to_check):
+                    if src is None or not any(src.is_relative_to(root) for root in roots_to_check):
                         bound_assets.append({
                             "slot": slot_label,
                             "token": None,
                             "name": src_raw.name or raw_src,
                             "rel_path": "[blocked: outside project root]",
+                            "url": "",
+                            "sha256": sha_val,
+                            "exists": False,
+                            "blocked": True,
+                        })
+                        continue
+                    if src.suffix.lower() not in ALLOWED_ASSET_EXTS:
+                        bound_assets.append({
+                            "slot": slot_label,
+                            "token": None,
+                            "name": src.name,
+                            "rel_path": "[blocked: unsupported media type]",
                             "url": "",
                             "sha256": sha_val,
                             "exists": False,
@@ -539,8 +561,8 @@ def scan_project(config_path: Path | str | None = None) -> tuple[dict[str, Any],
                             "exists": False,
                         })
         elif grave_tv2 is not None and mp4.name in legacy_workflow_map:
-            wf_path = (grave_tv2 / str(legacy_workflow_map[mp4.name])).resolve()
-            if _is_within_roots(wf_path, [grave_tv2]) and wf_path.is_file():
+            wf_path = _safe_resolve(grave_tv2 / str(legacy_workflow_map[mp4.name]))
+            if wf_path is not None and _is_within_roots(wf_path, [grave_tv2]) and wf_path.is_file():
                 lw = _parse_legacy_workflow(wf_path, legacy_img_idx)
                 if lw is None:
                     provenance = "receipt_invalid"

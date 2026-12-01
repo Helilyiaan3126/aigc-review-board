@@ -33,9 +33,9 @@ WEB_INDEX = BOARD_ROOT / "web" / "index.html"
 STATE_PATH = BOARD_ROOT / "data" / "review_state.json"
 
 MAX_JSON_BODY_BYTES = 1024 * 1024
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _CONTENT_LENGTH_RX = re.compile(r"^\d+$")
-_BYTE_RANGE_RX = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+_RANGE_SPEC_RX = re.compile(r"^(\d*)-(\d*)$")
 
 _LOCK = threading.RLock()
 _CONFIG_PATH: Path | None = None
@@ -55,38 +55,57 @@ def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _parse_byte_range(range_hdr: str, size: int) -> tuple[int, int] | None:
+def _parse_byte_range(range_hdr: str, size: int) -> tuple[str, int, int] | tuple[str]:
     """Parse a single RFC 9110 byte-range-spec against `size`.
 
-    Returns inclusive `(start, end)` or `None` when malformed or unsatisfiable.
+    Returns:
+      - `("ignore",)` for unknown range units, multi-ranges, or invalid syntax (serve 200 OK).
+      - `("unsatisfiable",)` for valid single byte ranges that cannot be satisfied (serve 416).
+      - `("ok", start, end)` with inclusive byte offsets (serve 206).
     """
-    if size <= 0:
-        return None
-    m = _BYTE_RANGE_RX.fullmatch(range_hdr.strip())
+    stripped = range_hdr.strip()
+    if not stripped[:6].lower() == "bytes=":
+        return ("ignore",)
+    spec = stripped[6:].strip()
+    if "," in spec:
+        return ("ignore",)
+    m = _RANGE_SPEC_RX.fullmatch(spec)
     if not m:
-        return None
+        return ("ignore",)
     start_s, end_s = m.group(1), m.group(2)
     if not start_s and not end_s:
-        return None
+        return ("ignore",)
+    if size <= 0:
+        return ("unsatisfiable",)
+    max_digits = len(str(size))
     if not start_s:
-        suffix = int(end_s)
-        if suffix <= 0:
-            return None
-        return max(0, size - suffix), size - 1
-    start = int(start_s)
+        norm_end = end_s.lstrip("0")
+        if not norm_end:
+            return ("unsatisfiable",)
+        if len(norm_end) > max_digits:
+            return ("ok", 0, size - 1)
+        suffix = int(norm_end)
+        return ("ok", max(0, size - suffix), size - 1)
+    norm_start = start_s.lstrip("0") or "0"
+    if len(norm_start) > max_digits:
+        return ("unsatisfiable",)
+    start = int(norm_start)
     if start >= size:
-        return None
+        return ("unsatisfiable",)
     if not end_s:
-        return start, size - 1
-    end = int(end_s)
+        return ("ok", start, size - 1)
+    norm_end = end_s.lstrip("0") or "0"
+    if len(norm_end) > max_digits:
+        return ("ok", start, size - 1)
+    end = int(norm_end)
     if end < start:
-        return None
-    return start, min(end, size - 1)
+        return ("unsatisfiable",)
+    return ("ok", start, min(end, size - 1))
 
 
 def _sanitize_csv_cell(value: Any) -> str:
     text = "" if value is None else str(value)
-    if text.startswith(_CSV_FORMULA_PREFIXES):
+    if text.startswith(_CSV_FORMULA_PREFIXES) or text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
         return "'" + text
     return text
 
@@ -110,8 +129,8 @@ def _load_review_state() -> dict[str, Any]:
                 shots = d.get("shots")
                 takes = d.get("takes")
                 return {
-                    "shots": shots if isinstance(shots, dict) else {},
-                    "takes": takes if isinstance(takes, dict) else {},
+                    "shots": {k: v for k, v in shots.items() if isinstance(v, dict)} if isinstance(shots, dict) else {},
+                    "takes": {k: v for k, v in takes.items() if isinstance(v, dict)} if isinstance(takes, dict) else {},
                 }
         except Exception:
             pass
@@ -204,13 +223,20 @@ class ReviewHandler(BaseHTTPRequestHandler):
         )
 
     def _read_json(self) -> dict[str, Any]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        raw_lens = self.headers.get_all("Content-Length") or []
+        if not raw_lens:
             return {}
-        stripped_len = raw_len.strip()
+        cleaned_lens = [v.strip() for v in raw_lens]
+        if len(set(cleaned_lens)) > 1:
+            raise _RequestError(400, "Conflicting Content-Length headers")
+        stripped_len = cleaned_lens[0]
         if not _CONTENT_LENGTH_RX.fullmatch(stripped_len):
             raise _RequestError(400, "Invalid Content-Length header")
-        n = int(stripped_len)
+        norm_len = stripped_len.lstrip("0") or "0"
+        if len(norm_len) > len(str(MAX_JSON_BODY_BYTES)):
+            self.close_connection = True
+            raise _RequestError(413, f"Request body exceeds limit of {MAX_JSON_BODY_BYTES} bytes")
+        n = int(norm_len)
         if n > MAX_JSON_BODY_BYTES:
             self.close_connection = True
             raise _RequestError(413, f"Request body exceeds limit of {MAX_JSON_BODY_BYTES} bytes")
@@ -259,25 +285,26 @@ class ReviewHandler(BaseHTTPRequestHandler):
         range_hdr = self.headers.get("Range")
         if range_hdr is not None:
             parsed = _parse_byte_range(range_hdr, size)
-            if parsed is None:
+            if parsed[0] == "unsatisfiable":
                 self.send_response(416)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Range", f"bytes */{size}")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            start, end = parsed
-            length = end - start + 1
-            self.send_response(206)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.send_header("Content-Length", str(length))
-            self.send_header("Cache-Control", "public, max-age=3600")
-            self.end_headers()
-            if not head_only:
-                self._stream_file(path, start, length)
-            return
+            if parsed[0] == "ok":
+                _, start, end = parsed
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                if not head_only:
+                    self._stream_file(path, start, length)
+                return
 
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -301,14 +328,16 @@ class ReviewHandler(BaseHTTPRequestHandler):
             rows = []
             for s in data.get("shots") or []:
                 sid = s["shot_id"]
-                sr = rev_shots.get(sid) or {}
+                raw_sr = rev_shots.get(sid) if isinstance(rev_shots, dict) else None
+                sr = raw_sr if isinstance(raw_sr, dict) else {}
                 picked_id = sr.get("picked_take_id") or (s["takes"][0]["take_id"] if s["takes"] else "")
                 picked_take = next(
                     (t for t in s["takes"] if t["take_id"] == picked_id),
                     s["takes"][0] if s["takes"] else None,
                 )
                 effective_take_id = picked_take["take_id"] if picked_take else picked_id
-                tr = rev_takes.get(effective_take_id) or {}
+                raw_tr = rev_takes.get(effective_take_id) if isinstance(rev_takes, dict) else None
+                tr = raw_tr if isinstance(raw_tr, dict) else {}
                 bound_str = " | ".join(
                     f"{a['slot']}:{a['name']}" for a in (picked_take["bound_assets"] if picked_take else [])
                 )
@@ -440,7 +469,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
                             raise _RequestError(400, "missing shot_id")
                         sid = raw_sid.strip()
                         updates = _validate_review_fields(body, ("status", "picked_take_id", "note"))
-                        cur = dict(_REVIEW_STATE["shots"].get(sid) or {"status": "", "picked_take_id": "", "note": ""})
+                        raw_cur = _REVIEW_STATE["shots"].get(sid)
+                        cur = dict(raw_cur) if isinstance(raw_cur, dict) else {"status": "", "picked_take_id": "", "note": ""}
                         cur.update(updates)
                         cur["updated_at"] = ts
                         _REVIEW_STATE["shots"][sid] = cur
@@ -453,7 +483,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
                             raise _RequestError(400, "missing take_id")
                         tid = raw_tid.strip()
                         updates = _validate_review_fields(body, ("verdict", "note"))
-                        cur = dict(_REVIEW_STATE["takes"].get(tid) or {"verdict": "", "note": ""})
+                        raw_cur = _REVIEW_STATE["takes"].get(tid)
+                        cur = dict(raw_cur) if isinstance(raw_cur, dict) else {"verdict": "", "note": ""}
                         cur.update(updates)
                         cur["updated_at"] = ts
                         _REVIEW_STATE["takes"][tid] = cur

@@ -5,11 +5,11 @@ import csv
 import http.client
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
-import urllib.error
 import urllib.request
 from contextlib import contextmanager, redirect_stderr
 from http.server import ThreadingHTTPServer
@@ -330,22 +330,42 @@ class ReviewBoardTests(unittest.TestCase):
             self.assertEqual(hdrs.get("content-range"), "bytes 7-9/10")
             self.assertEqual(body, b"789")
 
-            # Invalid & out-of-bounds ranges -> 416 with Content-Range: bytes */10
+            # Out-of-bounds, inverted, or zero-suffix ranges -> 416 with Content-Range: bytes */10
             for bad_range in (
                 "bytes=10-",
                 "bytes=10-12",
                 "bytes=5-2",
                 "bytes=-0",
+                f"bytes={'9' * 5000}-",
+            ):
+                st, hdrs, body = self._raw_request(port, "GET", ten_url, headers={"Range": bad_range})
+                self.assertEqual(st, 416, f"Expected 416 for Range={bad_range[:24]!r}, got {st}")
+                self.assertEqual(hdrs.get("content-range"), "bytes */10")
+                self.assertEqual(body, b"")
+
+            # Huge (>4300-digit) end or suffix clamps cleanly without int_max_str_digits ValueError
+            st, hdrs, body = self._raw_request(port, "GET", ten_url, headers={"Range": f"bytes=0-{'9' * 5000}"})
+            self.assertEqual(st, 206)
+            self.assertEqual(hdrs.get("content-range"), "bytes 0-9/10")
+            self.assertEqual(body, b"0123456789")
+
+            st, hdrs, body = self._raw_request(port, "GET", ten_url, headers={"Range": f"bytes=-{'9' * 5000}"})
+            self.assertEqual(st, 206)
+            self.assertEqual(hdrs.get("content-range"), "bytes 0-9/10")
+            self.assertEqual(body, b"0123456789")
+
+            # RFC 9110 §14.2: unknown range units, multi-ranges, and syntactically invalid specs serve 200 OK
+            for ignored_range in (
+                "items=0-3",
+                "bytes=0-1, 2-3",
                 "bytes=-",
                 "bytes=abc-def",
                 "bytes=0-3junk",
-                "bytes=0-1, 2-3",
-                "items=0-3",
             ):
-                st, hdrs, body = self._raw_request(port, "GET", ten_url, headers={"Range": bad_range})
-                self.assertEqual(st, 416, f"Expected 416 for Range={bad_range!r}, got {st}")
-                self.assertEqual(hdrs.get("content-range"), "bytes */10")
-                self.assertEqual(body, b"")
+                st, hdrs, body = self._raw_request(port, "GET", ten_url, headers={"Range": ignored_range})
+                self.assertEqual(st, 200, f"Expected 200 for Range={ignored_range!r}, got {st}")
+                self.assertEqual(hdrs.get("content-length"), "10")
+                self.assertEqual(body, b"0123456789")
 
             # 0-byte media: 200 without Range, 416 with bytes */0 for any Range
             st, hdrs, body = self._raw_request(port, "GET", empty_url)
@@ -488,10 +508,35 @@ class ReviewBoardTests(unittest.TestCase):
             self.assertEqual(by_shot["S02"][7], "'-2+3")
             self.assertEqual(by_shot["S02"][8], "'@SUM(1,1)")
             self.assertEqual(by_shot["S03"][7], "'\t=1+1")
-            # Safe cells are not altered
+            # Safe cells are not altered; leading LF and leading-whitespace formula triggers are neutralized
             self.assertEqual(by_shot["S01"][0], "S01")
             self.assertEqual(by_shot["S03"][2], "pass")
             self.assertEqual(server._sanitize_csv_cell("\r=HYPERLINK()"), "'\r=HYPERLINK()")
+            self.assertEqual(server._sanitize_csv_cell("\n=1+1"), "'\n=1+1")
+            self.assertEqual(server._sanitize_csv_cell("  =1+1"), "'  =1+1")
+            self.assertEqual(server._sanitize_csv_cell("  +1+1"), "'  +1+1")
+
+            # Huge (>4300-digit) Content-Length -> 413; duplicate conflicting Content-Length -> 400
+            st, _hdrs, _body = self._raw_request(
+                port,
+                "POST",
+                "/api/review",
+                headers={"Content-Type": "application/json", "Content-Length": "9" * 5000},
+            )
+            self.assertEqual(st, 413)
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("POST", "/api/review", skip_accept_encoding=True)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", "10")
+                conn.putheader("Content-Length", "20")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+            finally:
+                conn.close()
 
             # Verify JSON export preserves raw un-prefixed strings
             st, _hdrs, json_raw = self._raw_request(port, "GET", "/api/export?fmt=json")
@@ -506,6 +551,23 @@ class ReviewBoardTests(unittest.TestCase):
                 self.assertEqual(st, 400)
                 self.assertIn("Unsupported export format", json.loads(err_raw.decode("utf-8"))["error"])
 
+            # Corrupt non-dict shot/take entries in review_state.json do not crash export or review POST
+            state_file.write_text(
+                json.dumps({"shots": {"S01": "corrupted_string"}, "takes": {s01_take_id: "corrupted"}}),
+                encoding="utf-8",
+            )
+            server.refresh_scan()
+            st, _hdrs, _body = self._raw_request(port, "GET", "/api/export?fmt=json")
+            self.assertEqual(st, 200)
+            st, _hdrs, _body = self._raw_request(
+                port,
+                "POST",
+                "/api/review",
+                body=json.dumps({"scope": "shot", "shot_id": "S01", "status": "hold"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+
     def test_web_index_has_xss_safe_escaping_helpers(self) -> None:
         html = server.WEB_INDEX.read_text(encoding="utf-8")
         self.assertIn("function escJsAttr(", html)
@@ -513,6 +575,90 @@ class ReviewBoardTests(unittest.TestCase):
         self.assertIn("CSS.escape", html)
         self.assertNotIn("全部 20 镜", html)
         self.assertNotIn("openLightbox('${", html)
+
+    def test_scan_blocks_nul_paths_non_media_inputs_and_junction_top_winner(self) -> None:
+        import subprocess
+
+        proj_root = self.tmp_dir / "sec_proj"
+        (proj_root / "assets" / "scenes").mkdir(parents=True, exist_ok=True)
+        (proj_root / "assets" / "scenes" / "secret_notes.txt").write_text("private notes", encoding="utf-8")
+        (proj_root / "assets" / "scenes" / "valid_ref.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        s02_dir = proj_root / "outputs" / "S02" / "v1_baseline"
+        s02_dir.mkdir(parents=True, exist_ok=True)
+        (s02_dir / "S02_t1.mp4").write_bytes(b"video_bytes")
+        (s02_dir / "S02_t1_receipt.json").write_text(
+            json.dumps({
+                "profile": "test",
+                "prompt_zh": "safe",
+                "input_files": [
+                    {"slot": "NullByte", "source_path": "assets/bad\x00name.png"},
+                    {"slot": "NonMedia", "source_path": "assets/scenes/secret_notes.txt"},
+                    {"slot": "ValidPng", "source_path": "assets/scenes/valid_ref.png"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        # Junction / symlinked outputs/S01 -> outside directory must never be hashed or registered
+        outside_s01 = self.tmp_dir / "outside_s01"
+        outside_s01.mkdir(parents=True, exist_ok=True)
+        outside_top = outside_s01 / "S01.mp4"
+        outside_top.write_bytes(b"OUTSIDE_SECRET_MP4")
+        outputs_dir = proj_root / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        s01_link = outputs_dir / "S01"
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(s01_link), str(outside_s01)], check=True, capture_output=True)
+        else:
+            os.symlink(outside_s01, s01_link, target_is_directory=True)
+
+        # Legacy workflow map with NUL byte must not crash scan_project
+        legacy_dir = self.tmp_dir / "legacy_wf"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        s03_dir = proj_root / "outputs" / "S03" / "v1_baseline"
+        s03_dir.mkdir(parents=True, exist_ok=True)
+        (s03_dir / "S03_leg.mp4").write_bytes(b"leg_video")
+
+        cfg_file = self.tmp_dir / "sec_cfg.json"
+        cfg_file.write_text(
+            json.dumps({
+                "board_name": "Sec Test",
+                "host": "127.0.0.1",
+                "port": 8199,
+                "project_id": "sec-test",
+                "project_root": str(proj_root),
+                "grave_tv2_root": str(legacy_dir),
+                "shot_catalog": [
+                    ["S01", "S1", "0-1"],
+                    ["S02", "S2", "1-2"],
+                    ["S03", "S3", "2-3"],
+                ],
+                "legacy_workflow_map": {"S03_leg.mp4": "bad\x00wf.json"},
+            }),
+            encoding="utf-8",
+        )
+        probe_cache = self.tmp_dir / "sec_probe.json"
+        with (
+            mock.patch.object(scanner, "PROBE_CACHE_PATH", probe_cache),
+            mock.patch.object(scanner, "_content_fingerprint", wraps=scanner._content_fingerprint) as fp_spy,
+        ):
+            payload, media_map = scanner.scan_project(cfg_file)
+
+        # Ensure outside junction target was never opened/hashed or exposed via media_map
+        hashed_paths = [call.args[0].resolve() for call in fp_spy.call_args_list]
+        self.assertNotIn(outside_top.resolve(), hashed_paths)
+        self.assertNotIn(outside_top.resolve(), set(media_map.values()))
+        self.assertNotIn((proj_root / "assets" / "scenes" / "secret_notes.txt").resolve(), set(media_map.values()))
+
+        s02_take = next(s for s in payload["shots"] if s["shot_id"] == "S02")["takes"][0]
+        by_slot = {a["slot"]: a for a in s02_take["bound_assets"]}
+        self.assertTrue(by_slot["NullByte"].get("blocked"))
+        self.assertFalse(by_slot["NullByte"]["exists"])
+        self.assertTrue(by_slot["NonMedia"].get("blocked"))
+        self.assertFalse(by_slot["NonMedia"]["exists"])
+        self.assertIsNone(by_slot["NonMedia"]["token"])
+        self.assertTrue(by_slot["ValidPng"]["exists"])
 
 
 if __name__ == "__main__":
