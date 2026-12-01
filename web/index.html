@@ -269,7 +269,7 @@ button.st-hold.active { background: var(--blue-dim); border-color: var(--blue); 
     <section class="view active" id="view-storyboard">
       <div class="toolbar">
         <div class="filter-group" id="sbFilters">
-          <button class="active" data-f="all" onclick="setFilter('all')">全部 20 镜</button>
+          <button class="active" data-f="all" id="filterAllBtn" onclick="setFilter('all')">全部镜头</button>
           <button data-f="pass" onclick="setFilter('pass')">✓ 已通过</button>
           <button data-f="rework" onclick="setFilter('rework')">✗ 需修改</button>
           <button data-f="hold" onclick="setFilter('hold')">? 待定</button>
@@ -353,11 +353,29 @@ const STATE = {
   compareB: 1,
   assetsRendered: false,
   canvasBuilt: false,
+  canvasEventsBound: false,
   saveTimers: {},
 };
 
 function esc(s) {
-  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+function escJsAttr(s) {
+  return esc(
+    JSON.stringify(String(s ?? ''))
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029')
+  );
+}
+
+function findShotCard(sid) {
+  const escaped = (window.CSS && typeof CSS.escape === 'function')
+    ? CSS.escape(String(sid))
+    : String(sid).replace(/["\\]/g, '\\$&');
+  return document.querySelector(`.card[data-shot="${escaped}"]`);
 }
 
 function getShot(sid) {
@@ -390,6 +408,7 @@ function statusPillHtml(st) {
 function provenancePillHtml(t) {
   if (t.provenance === 'receipt_verified') return '<span class="pill ok">✓ 实测回执验真</span>';
   if (t.provenance === 'legacy_workflow_verified') return '<span class="pill purple">✓ 历史工作流验真</span>';
+  if (t.provenance === 'receipt_invalid') return '<span class="pill err">⚠ 回执文件损坏</span>';
   return '<span class="pill warn">ℹ️ 外部生成·无本地绑定</span>';
 }
 
@@ -410,8 +429,19 @@ async function persistReview(payload, indicatorEl) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const d = await r.json();
-    if (d.ok && indicatorEl) {
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) {
+      if (indicatorEl) indicatorEl.textContent = '保存失败: ' + (d.error || r.status);
+      return;
+    }
+    if (d.saved_at) {
+      if (payload.scope === 'take' && payload.take_id) {
+        getTakeReview(payload.take_id).updated_at = d.saved_at;
+      } else if (payload.shot_id) {
+        getShotReview(payload.shot_id).updated_at = d.saved_at;
+      }
+    }
+    if (indicatorEl) {
       indicatorEl.textContent = '已自动保存 ' + (d.saved_at || '').slice(11);
     }
   } catch (e) {
@@ -437,7 +467,7 @@ function syncShotStatusDom(sid) {
   const rev = getShotReview(sid);
   updateTopStats();
   // Update card pill & buttons without touching <video> or <textarea>
-  const card = document.querySelector(`.card[data-shot="${sid}"]`);
+  const card = findShotCard(sid);
   if (card) {
     const pillBox = card.querySelector('[data-role="status-pill"]');
     if (pillBox) pillBox.innerHTML = statusPillHtml(rev.status);
@@ -482,7 +512,8 @@ function onShotNoteInput(sid, val, source) {
   rev.note = val;
   // Sync the other textarea (card <-> drawer) ONLY if it is NOT the focused element
   if (source !== 'card') {
-    const cardTa = document.querySelector(`.card[data-shot="${sid}"] .card-note-box`);
+    const card = findShotCard(sid);
+    const cardTa = card ? card.querySelector('.card-note-box') : null;
     if (cardTa && document.activeElement !== cardTa) cardTa.value = val;
   }
   if (source !== 'drawer') {
@@ -508,12 +539,12 @@ function onTakeNoteInput(tid, val) {
   }, 420);
 }
 
-// Switch active take inside ONE single card (never touches other 19 cards!)
+// Switch active take inside ONE single card (never touches other cards!)
 function switchCardTake(sid, tid) {
   STATE.selectedTakeByShot[sid] = tid;
   const shot = getShot(sid);
   const take = getActiveTake(shot);
-  const card = document.querySelector(`.card[data-shot="${sid}"]`);
+  const card = findShotCard(sid);
   if (!card || !take) return;
   const vid = card.querySelector('video');
   if (vid) {
@@ -542,12 +573,16 @@ function buildCardRefsHtml(t) {
   if (!t.bound_assets || !t.bound_assets.length) {
     return `<div style="font-size:11px;color:var(--text-muted);padding:4px 0;">${esc(t.provenance_label)}</div>`;
   }
-  return `<div class="ref-strip">${t.bound_assets.map(a => `
-    <div class="ref-mini" title="${esc(a.slot + ' · ' + a.rel_path)}" onclick="${a.url ? `openLightbox('${a.url}','${esc(a.slot + ' · ' + a.name + ' (' + a.rel_path + ')')}')` : ''}">
-      ${a.url ? `<img src="${a.url}" loading="lazy" />` : `<div style="width:52px;height:52px;background:#2a1919;border:1px solid var(--red);border-radius:5px;display:grid;place-items:center;font-size:10px;color:var(--red);">缺失</div>`}
+  return `<div class="ref-strip">${t.bound_assets.map(a => {
+    const cap = a.slot + ' · ' + a.name + ' (' + a.rel_path + ')';
+    const clickAttr = a.url ? ` onclick="openLightbox(${escJsAttr(a.url)}, ${escJsAttr(cap)})"` : '';
+    return `
+    <div class="ref-mini" title="${esc(a.slot + ' · ' + a.rel_path)}"${clickAttr}>
+      ${a.url ? `<img src="${esc(a.url)}" loading="lazy" />` : `<div style="width:52px;height:52px;background:#2a1919;border:1px solid var(--red);border-radius:5px;display:grid;place-items:center;font-size:10px;color:var(--red);">缺失</div>`}
       <span>${esc(a.name)}</span>
     </div>
-  `).join('')}</div>`;
+  `;
+  }).join('')}</div>`;
 }
 
 function renderDeliverables() {
@@ -559,10 +594,10 @@ function renderDeliverables() {
     <div class="deliv-strip">
       <div>
         <div style="font-weight:700;color:var(--accent);">🎬 最新串联样片：${esc(d.name)}</div>
-        <div style="font-size:11.5px;color:var(--text-dim);">${esc(d.rel_path)} · ${d.probe.width}×${d.probe.height} · ${d.probe.duration}s · ${d.probe.size_mb}MB · ${d.probe.has_audio ? '有声' : '无声'}</div>
+        <div style="font-size:11.5px;color:var(--text-dim);">${esc(d.rel_path)} · ${esc(probeText(d))}</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
-        <button class="primary" onclick="openDeliverablePlayer('${d.url}','${esc(d.name)}')">▶ 弹窗观看全片串联样片</button>
+        <button class="primary" onclick="openDeliverablePlayer(${escJsAttr(d.url)}, ${escJsAttr(d.name)})">▶ 弹窗观看全片串联样片</button>
       </div>
     </div>
   `;
@@ -578,37 +613,37 @@ function renderStoryboard() {
       <span class="take-chip ${take && t.take_id === take.take_id ? 'active' : ''} ${rev.picked_take_id === t.take_id ? 'picked' : ''}"
         data-take-id="${esc(t.take_id)}"
         title="${esc(t.label + ' | ' + t.rel_path)}"
-        onclick="switchCardTake('${s.shot_id}','${esc(t.take_id)}')">${esc(t.label)}</span>
+        onclick="switchCardTake(${escJsAttr(s.shot_id)}, ${escJsAttr(t.take_id)})">${esc(t.label)}</span>
     `).join('');
     return `
-      <article class="card" data-shot="${s.shot_id}">
+      <article class="card" data-shot="${esc(s.shot_id)}">
         <div class="card-head">
           <div style="min-width:0;">
-            <div class="card-title">${s.shot_id} · ${esc(s.title)}</div>
+            <div class="card-title">${esc(s.shot_id)} · ${esc(s.title)}</div>
             <div class="card-sub">${esc(s.time_span)} · 共 ${s.takes.length} 个真实版本</div>
           </div>
           <div data-role="status-pill">${statusPillHtml(rev.status)}</div>
         </div>
         <div class="video-box">
-          ${take ? `<video src="${take.url}" controls preload="metadata" playsinline></video>` : '<div style="color:var(--text-muted);">暂无成片</div>'}
+          ${take ? `<video src="${esc(take.url)}" controls preload="metadata" playsinline></video>` : '<div style="color:var(--text-muted);">暂无成片</div>'}
         </div>
         <div class="card-body">
           <div class="take-strip">${chips}</div>
           <div class="meta-line" data-role="take-meta">${take ? buildCardMetaHtml(take) : ''}</div>
           <div data-role="take-refs">${take ? buildCardRefsHtml(take) : ''}</div>
           <textarea class="card-note-box" placeholder="直接打字写导演意见（自动保存，零闪屏）..."
-            oninput="onShotNoteInput('${s.shot_id}', this.value, 'card')">${esc(rev.note || '')}</textarea>
+            oninput="onShotNoteInput(${escJsAttr(s.shot_id)}, this.value, 'card')">${esc(rev.note || '')}</textarea>
         </div>
         <div class="card-foot">
           <div style="display:flex;gap:4px;">
-            <button class="st-pass ${rev.status==='pass'?'active':''}" data-set-status="pass" onclick="setShotStatus('${s.shot_id}','pass')">✓ 通过</button>
-            <button class="st-rework ${rev.status==='rework'?'active':''}" data-set-status="rework" onclick="setShotStatus('${s.shot_id}','rework')">✗ 改</button>
-            <button class="st-hold ${rev.status==='hold'?'active':''}" data-set-status="hold" onclick="setShotStatus('${s.shot_id}','hold')">?</button>
+            <button class="st-pass ${rev.status==='pass'?'active':''}" data-set-status="pass" onclick="setShotStatus(${escJsAttr(s.shot_id)}, 'pass')">✓ 通过</button>
+            <button class="st-rework ${rev.status==='rework'?'active':''}" data-set-status="rework" onclick="setShotStatus(${escJsAttr(s.shot_id)}, 'rework')">✗ 改</button>
+            <button class="st-hold ${rev.status==='hold'?'active':''}" data-set-status="hold" onclick="setShotStatus(${escJsAttr(s.shot_id)}, 'hold')">?</button>
           </div>
-          <span class="save-indicator" id="card-save-${s.shot_id}"></span>
+          <span class="save-indicator" id="card-save-${esc(s.shot_id)}"></span>
           <div style="display:flex;gap:4px;">
-            ${s.takes.length >= 2 ? `<button onclick="openDrawer('${s.shot_id}', true)">对比</button>` : ''}
-            <button class="primary" onclick="openDrawer('${s.shot_id}', false)">详情与绑定</button>
+            ${s.takes.length >= 2 ? `<button onclick="openDrawer(${escJsAttr(s.shot_id)}, true)">对比</button>` : ''}
+            <button class="primary" onclick="openDrawer(${escJsAttr(s.shot_id)}, false)">详情与绑定</button>
           </div>
         </div>
       </article>
@@ -626,7 +661,7 @@ function setFilter(f) {
 function applyStoryboardFilter() {
   const q = (document.getElementById('sbSearch').value || '').trim().toLowerCase();
   for (const s of (STATE.project?.shots || [])) {
-    const card = document.querySelector(`.card[data-shot="${s.shot_id}"]`);
+    const card = findShotCard(s.shot_id);
     if (!card) continue;
     const rev = getShotReview(s.shot_id);
     let ok = true;
@@ -717,7 +752,10 @@ function renderDrawer() {
   if (STATE.compareMode && shot.takes.length >= 2) {
     const tA = shot.takes[STATE.compareA] || shot.takes[0];
     const tB = shot.takes[STATE.compareB] || shot.takes[1];
-    const opts = (selIdx) => shot.takes.map((t, i) => `<option value="${i}" ${i===selIdx?'selected':''}>${esc(t.label)} (${t.probe.width}×${t.probe.height})</option>`).join('');
+    const opts = (selIdx) => shot.takes.map((t, i) => {
+      const dim = t.probe && t.probe.width ? ` (${t.probe.width}×${t.probe.height})` : '';
+      return `<option value="${i}" ${i===selIdx?'selected':''}>${esc(t.label + dim)}</option>`;
+    }).join('');
     playerHtml = `
       <div class="player-stage">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
@@ -731,13 +769,13 @@ function renderDrawer() {
         <div class="compare-grid">
           <div class="compare-col">
             <select style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:5px;" onchange="STATE.compareA=Number(this.value);renderDrawer();">${opts(STATE.compareA)}</select>
-            <video id="cmpVidA" src="${tA.url}" controls preload="metadata"></video>
+            <video id="cmpVidA" src="${esc(tA.url)}" controls preload="metadata"></video>
             <div class="meta-line">${buildCardMetaHtml(tA)}</div>
             ${buildCardRefsHtml(tA)}
           </div>
           <div class="compare-col">
             <select style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:5px;" onchange="STATE.compareB=Number(this.value);renderDrawer();">${opts(STATE.compareB)}</select>
-            <video id="cmpVidB" src="${tB.url}" controls preload="metadata"></video>
+            <video id="cmpVidB" src="${esc(tB.url)}" controls preload="metadata"></video>
             <div class="meta-line">${buildCardMetaHtml(tB)}</div>
             ${buildCardRefsHtml(tB)}
           </div>
@@ -748,16 +786,16 @@ function renderDrawer() {
     const isPicked = rev.picked_take_id === take.take_id;
     playerHtml = `
       <div class="player-stage">
-        <video class="single-video" src="${take.url}" controls preload="metadata"></video>
+        <video class="single-video" src="${esc(take.url)}" controls preload="metadata"></video>
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;">
           <div class="meta-line">
             ${provenancePillHtml(take)}
             <span class="pill muted">${esc(take.profile || 'unknown')}</span>
             <span class="pill muted">${esc(probeText(take))}</span>
-            ${take.seed != null ? `<span class="pill muted">Seed: ${take.seed}</span>` : ''}
-            ${take.elapsed_sec != null ? `<span class="pill muted">耗时: ${take.elapsed_sec}s</span>` : ''}
+            ${take.seed != null ? `<span class="pill muted">Seed: ${esc(take.seed)}</span>` : ''}
+            ${take.elapsed_sec != null ? `<span class="pill muted">耗时: ${esc(take.elapsed_sec)}s</span>` : ''}
           </div>
-          <button class="${isPicked ? 'active' : ''}" data-pick-btn="${esc(take.take_id)}" onclick="pickShotTake('${shot.shot_id}','${esc(take.take_id)}')">${isPicked ? '★ 已设为本镜定片' : '设为本镜定片'}</button>
+          <button class="${isPicked ? 'active' : ''}" data-pick-btn="${esc(take.take_id)}" onclick="pickShotTake(${escJsAttr(shot.shot_id)}, ${escJsAttr(take.take_id)})">${isPicked ? '★ 已设为本镜定片' : '设为本镜定片'}</button>
         </div>
         <div style="font-size:11px;color:var(--text-muted);margin-top:6px;font-family:var(--mono);">${esc(take.rel_path)}</div>
       </div>
@@ -768,9 +806,11 @@ function renderDrawer() {
   const boundHtml = take ? (
     take.bound_assets.length ? `
       <div class="bound-grid">
-        ${take.bound_assets.map(a => `
+        ${take.bound_assets.map(a => {
+          const cap = a.slot + ' · ' + a.name + ' | ' + a.rel_path;
+          return `
           <div class="bound-card">
-            ${a.url ? `<img src="${a.url}" onclick="openLightbox('${a.url}','${esc(a.slot + ' · ' + a.name + ' | ' + a.rel_path)}')" />`
+            ${a.url ? `<img src="${esc(a.url)}" onclick="openLightbox(${escJsAttr(a.url)}, ${escJsAttr(cap)})" />`
                     : `<div style="height:155px;display:grid;place-items:center;color:var(--red);">原图缺失</div>`}
             <div class="bcap">
               <strong>${esc(a.slot)}</strong>
@@ -778,37 +818,38 @@ function renderDrawer() {
               <div style="color:var(--text-muted);font-size:10px;margin-top:2px;">${esc(a.rel_path)}</div>
             </div>
           </div>
-        `).join('')}
+        `;
+        }).join('')}
       </div>
     ` : `<div style="color:var(--text-dim);font-size:12px;">${esc(take.provenance_label)}</div>`
   ) : '';
 
-  const takeRev = take ? getTakeReview(take.take_id) : { note: '' };
+  const takeRev = take ? getTakeReview(take.take_id) : { note: '', updated_at: '' };
 
   document.getElementById('drawerBody').innerHTML = `
     ${playerHtml}
 
     <div class="section-box">
       <div class="section-title">
-        <span>导演审片结论与实时修改意见（${shot.shot_id}）</span>
-        <span class="save-indicator" id="save-shot-${shot.shot_id}">${rev.updated_at ? '上次保存 ' + rev.updated_at : '实时自动保存 · 零闪屏'}</span>
+        <span>导演审片结论与实时修改意见（${esc(shot.shot_id)}）</span>
+        <span class="save-indicator" id="save-shot-${esc(shot.shot_id)}">${rev.updated_at ? '上次保存 ' + esc(rev.updated_at) : '实时自动保存 · 零闪屏'}</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-        <button class="st-pass ${rev.status==='pass'?'active':''}" data-drawer-status="pass" onclick="setShotStatus('${shot.shot_id}','pass')">✓ 通过锁片</button>
-        <button class="st-rework ${rev.status==='rework'?'active':''}" data-drawer-status="rework" onclick="setShotStatus('${shot.shot_id}','rework')">✗ 需要修改/重拍</button>
-        <button class="st-hold ${rev.status==='hold'?'active':''}" data-drawer-status="hold" onclick="setShotStatus('${shot.shot_id}','hold')">? 待定商议</button>
+        <button class="st-pass ${rev.status==='pass'?'active':''}" data-drawer-status="pass" onclick="setShotStatus(${escJsAttr(shot.shot_id)}, 'pass')">✓ 通过锁片</button>
+        <button class="st-rework ${rev.status==='rework'?'active':''}" data-drawer-status="rework" onclick="setShotStatus(${escJsAttr(shot.shot_id)}, 'rework')">✗ 需要修改/重拍</button>
+        <button class="st-hold ${rev.status==='hold'?'active':''}" data-drawer-status="hold" onclick="setShotStatus(${escJsAttr(shot.shot_id)}, 'hold')">? 待定商议</button>
       </div>
-      <textarea class="drawer-textarea" id="drawer-note-${shot.shot_id}"
-        placeholder="在这里实时记录导演对 ${shot.shot_id} 的修改意见、剪辑裁切点或下轮重拍要求（停止输入 0.4 秒自动保存）..."
-        oninput="onShotNoteInput('${shot.shot_id}', this.value, 'drawer')">${esc(rev.note || '')}</textarea>
+      <textarea class="drawer-textarea" id="drawer-note-${esc(shot.shot_id)}"
+        placeholder="在这里实时记录导演对 ${esc(shot.shot_id)} 的修改意见、剪辑裁切点或下轮重拍要求（停止输入 0.4 秒自动保存）..."
+        oninput="onShotNoteInput(${escJsAttr(shot.shot_id)}, this.value, 'drawer')">${esc(rev.note || '')}</textarea>
       ${take ? `
         <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
           <span style="font-size:12px;color:var(--text-dim);">针对当前版本（${esc(take.label)}）的单独批注：</span>
-          <span class="save-indicator" id="save-take-${esc(take.take_id)}"></span>
+          <span class="save-indicator" id="save-take-${esc(take.take_id)}">${takeRev.updated_at ? '上次保存 ' + esc(takeRev.updated_at) : ''}</span>
         </div>
         <textarea class="drawer-textarea" style="min-height:56px;margin-top:4px;"
           placeholder="记录这条具体版本的穿帮秒数、优点或问题..."
-          oninput="onTakeNoteInput('${esc(take.take_id)}', this.value)">${esc(takeRev.note || '')}</textarea>
+          oninput="onTakeNoteInput(${escJsAttr(take.take_id)}, this.value)">${esc(takeRev.note || '')}</textarea>
       ` : ''}
     </div>
 
@@ -819,7 +860,7 @@ function renderDrawer() {
       </div>
       <div class="takes-list">
         ${shot.takes.map(t => `
-          <div class="take-row ${take && t.take_id === take.take_id ? 'active' : ''}" onclick="selectDrawerTake('${shot.shot_id}','${esc(t.take_id)}')">
+          <div class="take-row ${take && t.take_id === take.take_id ? 'active' : ''}" onclick="selectDrawerTake(${escJsAttr(shot.shot_id)}, ${escJsAttr(t.take_id)})">
             <div style="min-width:0;">
               <div style="font-weight:600;">${esc(t.label)} ${rev.picked_take_id===t.take_id ? '<span class="pill ok">★ 已选定片</span>' : ''}</div>
               <div style="font-size:11px;color:var(--text-dim);margin-top:2px;">${esc(probeText(t))} · 实绑 ${t.bound_assets.length} 图 · ${esc(t.finished_at || '')}</div>
@@ -905,8 +946,8 @@ function renderAssetsView() {
       html += `<div class="asset-grid" style="grid-template-columns:repeat(auto-fill,minmax(290px,1fr));">` + g.items.map(a => `
         <div class="asset-tile" style="padding:10px;">
           <div class="asset-name" style="margin-bottom:6px;">${esc(a.name)}</div>
-          <audio src="${a.url}" controls preload="none" style="width:100%;height:34px;"></audio>
-          <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">${esc(a.rel_path)} · ${a.size_kb} KB</div>
+          <audio src="${esc(a.url)}" controls preload="none" style="width:100%;height:34px;"></audio>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">${esc(a.rel_path)} · ${esc(a.size_kb)} KB</div>
         </div>
       `).join('') + `</div>`;
     } else {
@@ -917,17 +958,18 @@ function renderAssetsView() {
           const k = u.shot_id + '|' + u.take_id;
           if (!seen.has(k)) { seen.add(k); uniqShots.push(u); }
         }
+        const cap = a.name + ' | ' + a.rel_path;
         return `
           <div class="asset-tile">
             <div class="asset-thumb">
-              <img src="${a.url}" loading="lazy" onclick="openLightbox('${a.url}','${esc(a.name + ' | ' + a.rel_path)}')" />
+              <img src="${esc(a.url)}" loading="lazy" onclick="openLightbox(${escJsAttr(a.url)}, ${escJsAttr(cap)})" />
             </div>
             <div class="asset-meta">
               <div class="asset-name">${esc(a.name)}</div>
-              <div style="font-size:10.5px;color:var(--text-muted);">${a.size_kb} KB · ${uniqShots.length ? `实际被 ${uniqShots.length} 条成片绑定` : '暂未被成片绑定'}</div>
+              <div style="font-size:10.5px;color:var(--text-muted);">${esc(a.size_kb)} KB · ${uniqShots.length ? `实际被 ${uniqShots.length} 条成片绑定` : '暂未被成片绑定'}</div>
               ${uniqShots.length ? `
                 <div class="usage-tags">
-                  ${uniqShots.slice(0, 8).map(u => `<span class="usage-tag" title="${esc(u.take_label + ' · ' + u.slot)}" onclick="jumpToShotTake('${u.shot_id}','${esc(u.take_id)}')">${u.shot_id}</span>`).join('')}
+                  ${uniqShots.slice(0, 8).map(u => `<span class="usage-tag" title="${esc(u.take_label + ' · ' + u.slot)}" onclick="jumpToShotTake(${escJsAttr(u.shot_id)}, ${escJsAttr(u.take_id)})">${esc(u.shot_id)}</span>`).join('')}
                   ${uniqShots.length > 8 ? `<span class="pill muted">+${uniqShots.length - 8}</span>` : ''}
                 </div>
               ` : ''}
@@ -961,13 +1003,13 @@ function buildCanvasView() {
     const rev = getShotReview(s.shot_id);
     const take = getActiveTake(s);
     return `
-      <div class="card" style="cursor:pointer;" onclick="openDrawer('${s.shot_id}', false)">
+      <div class="card" style="cursor:pointer;" onclick="openDrawer(${escJsAttr(s.shot_id)}, false)">
         <div class="card-head">
-          <div><div class="card-title">${s.shot_id} · ${esc(s.title)}</div><div class="card-sub">${s.takes.length} 版本</div></div>
+          <div><div class="card-title">${esc(s.shot_id)} · ${esc(s.title)}</div><div class="card-sub">${s.takes.length} 版本</div></div>
           <div>${statusPillHtml(rev.status)}</div>
         </div>
         <div class="video-box" style="height:220px;">
-          ${take ? `<video src="${take.url}" preload="metadata" muted loop onmouseenter="this.play()" onmouseleave="this.pause()"></video>` : ''}
+          ${take ? `<video src="${esc(take.url)}" preload="metadata" muted loop onmouseenter="this.play()" onmouseleave="this.pause()"></video>` : ''}
         </div>
         <div style="padding:8px 10px;font-size:11px;color:var(--text-dim);">
           ${take ? esc(take.label) : '无片'} · 实绑 ${take ? take.bound_assets.length : 0} 图
@@ -976,21 +1018,24 @@ function buildCanvasView() {
     `;
   }).join('');
   applyCanvas();
-  const shell = document.getElementById('canvasShell');
-  shell.onmousedown = e => { if (e.target.closest('.card,button')) return; cPanning = true; cStartX = e.clientX - cX; cStartY = e.clientY - cY; shell.classList.add('panning'); };
-  window.addEventListener('mousemove', e => { if (!cPanning) return; cX = e.clientX - cStartX; cY = e.clientY - cStartY; applyCanvas(); });
-  window.addEventListener('mouseup', () => { cPanning = false; shell.classList.remove('panning'); });
-  shell.addEventListener('wheel', e => {
-    e.preventDefault();
-    const r = shell.getBoundingClientRect();
-    const mx = e.clientX - r.left, my = e.clientY - r.top;
-    const f = e.deltaY < 0 ? 1.1 : 0.9;
-    const ns = Math.max(0.2, Math.min(1.8, cScale * f));
-    cX = mx - (mx - cX) * (ns / cScale);
-    cY = my - (my - cY) * (ns / cScale);
-    cScale = ns;
-    applyCanvas();
-  }, { passive: false });
+  if (!STATE.canvasEventsBound) {
+    STATE.canvasEventsBound = true;
+    const shell = document.getElementById('canvasShell');
+    shell.onmousedown = e => { if (e.target.closest('.card,button')) return; cPanning = true; cStartX = e.clientX - cX; cStartY = e.clientY - cY; shell.classList.add('panning'); };
+    window.addEventListener('mousemove', e => { if (!cPanning) return; cX = e.clientX - cStartX; cY = e.clientY - cStartY; applyCanvas(); });
+    window.addEventListener('mouseup', () => { cPanning = false; shell.classList.remove('panning'); });
+    shell.addEventListener('wheel', e => {
+      e.preventDefault();
+      const r = shell.getBoundingClientRect();
+      const mx = e.clientX - r.left, my = e.clientY - r.top;
+      const f = e.deltaY < 0 ? 1.1 : 0.9;
+      const ns = Math.max(0.2, Math.min(1.8, cScale * f));
+      cX = mx - (mx - cX) * (ns / cScale);
+      cY = my - (my - cY) * (ns / cScale);
+      cScale = ns;
+      applyCanvas();
+    }, { passive: false });
+  }
 }
 
 /* Tabs & Lightbox & Deliverable Modal */
@@ -1017,7 +1062,7 @@ function openDeliverablePlayer(url, name) {
   document.getElementById('btnCompare').style.display = 'none';
   document.getElementById('drawerBody').innerHTML = `
     <div class="player-stage">
-      <video class="single-video" style="max-height:76vh;" src="${url}" controls autoplay playsinline></video>
+      <video class="single-video" style="max-height:76vh;" src="${esc(url)}" controls autoplay playsinline></video>
     </div>
   `;
   document.getElementById('drawerBackdrop').classList.add('open');
@@ -1028,11 +1073,16 @@ async function loadData(rescan = false) {
   const r = await fetch(url);
   const d = await r.json();
   STATE.project = d.project;
-  STATE.reviews = d.reviews || { shots: {}, takes: {} };
+  STATE.reviews = {
+    shots: (d.reviews && typeof d.reviews.shots === 'object' && d.reviews.shots) || {},
+    takes: (d.reviews && typeof d.reviews.takes === 'object' && d.reviews.takes) || {},
+  };
   const st = d.project.stats;
   document.getElementById('boardTitle').textContent = d.project.board_name;
   document.getElementById('boardSub').textContent =
     `真实扫描：${st.shots_with_takes}/${st.total_shots} 镜 · ${st.total_takes} 条成片（${st.verified_takes} 条绑定验真）· ${st.total_assets} 项资产 · 扫描于 ${d.project.scanned_at}`;
+  const allBtn = document.getElementById('filterAllBtn');
+  if (allBtn) allBtn.textContent = `全部 ${st.total_shots} 镜`;
   updateTopStats();
   renderDeliverables();
   renderStoryboard();
