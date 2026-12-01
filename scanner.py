@@ -71,13 +71,13 @@ def _file_token(path: Path) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def _content_fingerprint(path: Path) -> str:
+def _file_sha256(path: Path, cache: dict[str, Any]) -> str:
     st = path.stat()
-    h = hashlib.sha256()
-    h.update(str(st.st_size).encode())
-    with path.open("rb") as f:
-        h.update(f.read(65536))
-    return h.hexdigest()[:16]
+    key = f"sha256|{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+    if key not in cache:
+        with path.open("rb") as stream:
+            cache[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return cache[key]
 
 
 def _load_probe_cache() -> dict[str, Any]:
@@ -258,6 +258,16 @@ def _classify_take_label(rel: Path, is_winner: bool) -> tuple[str, str, int]:
     return "other", f"{sub}/{name}", 55
 
 
+def update_stale_flag(shot: dict, reviews: dict) -> None:
+    picked = reviews.get("shots", {}).get(shot["shot_id"], {}).get("picked_take_id")
+    reviewed = reviews.get("takes", {})
+    shot["has_stale_assets"] = any(
+        t["stale_asset_count"] for i, t in enumerate(shot["takes"])
+        if i == 0 or t["is_winner"] or t["is_approved_dir"] or t["take_id"] == picked
+        or t["take_id"] in reviewed
+    )
+
+
 def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     """Scan project assets and video takes. Returns (payload, media_whitelist_map)."""
     cfg = load_config()
@@ -359,7 +369,7 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     for sid in shots:
         top_mp4 = out_root / sid / f"{sid}.mp4"
         if top_mp4.is_file():
-            top_winner_fp[sid] = _content_fingerprint(top_mp4)
+            top_winner_fp[sid] = _file_sha256(top_mp4, cache)
 
     deliverables: list[dict[str, Any]] = []
 
@@ -402,7 +412,7 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         if not target_sids:
             continue
 
-        fp = _content_fingerprint(mp4)
+        fp = _file_sha256(mp4, cache)
         # Skip duplicate top-level Sxx/Sxx.mp4 if its exact copy inside v2/v3 was already promoted as winner
         if len(parts) == 2 and top in matched_winner_sids:
             continue
@@ -506,12 +516,22 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         tok = register_media(mp4)
         pm = probe_media(mp4, cache)
         group_tag, label, prio = _classify_take_label(rel, is_winner)
-        take_id = f"{target_sids[0]}_{tok[:8]}"
+        for asset in bound_assets:
+            if not asset["exists"]:
+                asset["hash_status"] = "missing"
+            elif expected := asset["sha256"]:
+                actual = _file_sha256(media_map[asset["token"]], cache)
+                asset["hash_status"] = "verified" if actual.startswith(expected.lower()) else "drifted"
+            else:
+                asset["hash_status"] = "untracked"
+        stale_count = sum(a["hash_status"] in ("drifted", "missing") for a in bound_assets)
 
         for sid in target_sids:
             t_id = f"{sid}_{tok[:8]}"
             take_obj = {
                 "take_id": t_id,
+                "content_sha256": fp,
+                "stale_asset_count": stale_count,
                 "shot_id": sid,
                 "label": label,
                 "group_tag": group_tag,
@@ -549,6 +569,7 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
     for sid, _, _ in shot_catalog:
         s = shots[sid]
         s["takes"].sort(key=lambda t: (t["sort_prio"], -(t["probe"].get("width") or 0), t["filename"]))
+        update_stale_flag(s, {})
         shot_list.append(s)
 
     _save_probe_cache(cache)
