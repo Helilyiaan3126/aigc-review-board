@@ -269,7 +269,7 @@ button.st-hold.active { background: var(--blue-dim); border-color: var(--blue); 
     <section class="view active" id="view-storyboard">
       <div class="toolbar">
         <div class="filter-group" id="sbFilters">
-          <button class="active" data-f="all" onclick="setFilter('all')">全部 20 镜</button>
+          <button class="active" data-f="all" onclick="setFilter('all')">全部</button>
           <button data-f="pass" onclick="setFilter('pass')">✓ 已通过</button>
           <button data-f="rework" onclick="setFilter('rework')">✗ 需修改</button>
           <button data-f="hold" onclick="setFilter('hold')">? 待定</button>
@@ -533,6 +533,7 @@ function switchCardTake(sid, tid) {
 function buildCardMetaHtml(t) {
   return `
     ${provenancePillHtml(t)}
+    ${t.stale_asset_count ? `<span class="pill warn">参考图变更或缺失 · ${t.stale_asset_count}</span>` : ''}
     <span>${esc(t.profile || 'unknown')}</span>
     <span>· ${esc(probeText(t))}</span>
   `;
@@ -571,6 +572,7 @@ function renderDeliverables() {
 function renderStoryboard() {
   const grid = document.getElementById('sbGrid');
   const shots = STATE.project?.shots || [];
+  document.querySelector('[data-f="all"]').textContent = `全部 ${shots.length} 镜`;
   grid.innerHTML = shots.map(s => {
     const rev = getShotReview(s.shot_id);
     const take = getActiveTake(s);
@@ -699,6 +701,33 @@ function syncCompareVideos(action) {
   else if (action === 'reset') { va.currentTime = 0; vb.currentTime = 0; va.play(); vb.play(); }
 }
 
+function recipeDiff(a, b) {
+  const rows = [];
+  const change = (label, before, after) => {
+    if (before !== after) rows.push(`${label}：${before ?? '无'} → ${after ?? '无'}`);
+  };
+  for (const field of ['profile', 'seed', 'frames']) change(field, a[field], b[field]);
+  const assets = (take, slot) => take.bound_assets.filter(ref => ref.slot === slot)
+    .map(ref => ref.rel_path + (ref.sha256 ? ' #' + ref.sha256 : '')).join('、') || null;
+  const slots = new Set([...a.bound_assets, ...b.bound_assets].map(ref => ref.slot));
+  for (const slot of slots) change(slot, assets(a, slot), assets(b, slot));
+
+  const lines = text => (text || '').split(/\n|(?<=[。！？])/u).map(s => s.trim()).filter(Boolean);
+  const left = lines(a.prompt_zh), right = lines(b.prompt_zh);
+  let i = 0, j = 0;
+  while (i < left.length || j < right.length) {
+    if (i < left.length && left[i] === right[j]) {
+      i++;
+      j++;
+    } else if (j < right.length && (i === left.length || right.indexOf(left[i], j) >= 0)) {
+      rows.push('+ ' + right[j++]);
+    } else {
+      rows.push('− ' + left[i++]);
+    }
+  }
+  return `<strong>配方差异</strong><div class="prompt-pre">${esc(rows.join('\n') || '配方相同')}</div>`;
+}
+
 function renderDrawer() {
   const shot = getShot(STATE.drawerShotId);
   if (!shot) return;
@@ -742,6 +771,7 @@ function renderDrawer() {
             ${buildCardRefsHtml(tB)}
           </div>
         </div>
+        ${recipeDiff(tA, tB)}
       </div>
     `;
   } else if (take) {
@@ -774,6 +804,8 @@ function renderDrawer() {
                     : `<div style="height:155px;display:grid;place-items:center;color:var(--red);">原图缺失</div>`}
             <div class="bcap">
               <strong>${esc(a.slot)}</strong>
+              ${a.hash_status === 'missing' ? '<span class="pill err">原图缺失</span>' :
+                a.hash_status === 'drifted' ? '<span class="pill warn">参考图已变更</span>' : ''}
               <div>${esc(a.name)}</div>
               <div style="color:var(--text-muted);font-size:10px;margin-top:2px;">${esc(a.rel_path)}</div>
             </div>
@@ -1048,6 +1080,17 @@ async function manualRescan() {
 }
 
 document.addEventListener('keydown', e => {
+  if ((e.key === ',' || e.key === '.') && STATE.drawerShotId &&
+      !e.target.closest('input,textarea,select') && !document.querySelector('#lightbox.open')) {
+    const video = document.querySelector('#drawerBackdrop.open .single-video');
+    if (video && Number.isFinite(video.duration)) {
+      const take = getActiveTake(getShot(STATE.drawerShotId));
+      const step = (e.key === '.' ? 1 : -1) / (take.probe.fps || 24);
+      e.preventDefault();
+      video.pause();
+      video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + step));
+    }
+  }
   if (e.key === 'Escape') {
     if (document.getElementById('lightbox').classList.contains('open')) closeLightbox();
     else if (document.getElementById('drawerBackdrop').classList.contains('open')) closeDrawer();
