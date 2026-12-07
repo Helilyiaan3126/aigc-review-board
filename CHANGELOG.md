@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-07
+
+### Added & Changed
 
 - Preserve picks and notes across uniquely matched take moves using content SHA-256. Check receipt hash prefixes and flag changed or missing references on takes and shots.
 - Show the scanned shot count and compare profiles, seeds, frames, reference slots and prompt edits in the A/B view.
