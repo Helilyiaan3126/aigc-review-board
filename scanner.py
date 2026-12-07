@@ -241,8 +241,9 @@ def _classify_take_label(rel: Path, is_winner: bool) -> tuple[str, str, int]:
     if top == "02_baseline_for_rework":
         return "baseline", f"历史基准/候选 · {rel.stem}", 60
     if len(parts) == 2:
-        # e.g. S11/S11.mp4
-        return "winner", "★ 当前优选成片", 15
+        if is_winner:
+            return "winner", "★ 当前优选成片", 15
+        return "other", name, 55
     sub = parts[1] if len(parts) >= 2 else ""
     mapping = {
         "v3_iter2": ("iter", "v3_iter2 · 二轮高清精修", 20),
@@ -365,23 +366,17 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         }
 
     # Pre-compute top-level WINNER fingerprints per shot to deduplicate exact copy of v3_iter2/v2_iter1
-    top_winner_fp: dict[str, str] = {}
-    for sid in shots:
-        top_mp4 = out_root / sid / f"{sid}.mp4"
-        if top_mp4.is_file():
-            top_winner_fp[sid] = _file_sha256(top_mp4, cache)
+    winner_paths = {out_root / sid / f"{sid}.mp4" for sid in shots}
+    top_winner_fp = {p.parent.name: _file_sha256(p, cache) for p in winner_paths if p.is_file()}
 
     deliverables: list[dict[str, Any]] = []
 
     # 3. Scan every mp4 under outputs/
-    all_mp4s = sorted(out_root.rglob("*.mp4"))
-    # Track matched subfolder takes so we know whether top-level Sxx/Sxx.mp4 was already merged
+    # Visit named shot masters last so a matching iteration can represent the winner.
+    all_mp4s = sorted(out_root.rglob("*.mp4"), key=lambda p: (p in winner_paths, p))
     matched_winner_sids: set[str] = set()
-    # First pass: collect non-top-level or non-duplicate takes
-    ordered_mp4s = [p for p in all_mp4s if not (len(p.relative_to(out_root).parts) == 2 and p.relative_to(out_root).parts[0] in shots)]
-    top_level_mp4s = [p for p in all_mp4s if len(p.relative_to(out_root).parts) == 2 and p.relative_to(out_root).parts[0] in shots]
 
-    for mp4 in ordered_mp4s + top_level_mp4s:
+    for mp4 in all_mp4s:
         rel = mp4.relative_to(out_root)
         parts = rel.parts
         top = parts[0]
@@ -412,18 +407,14 @@ def scan_project() -> tuple[dict[str, Any], dict[str, Path]]:
         if not target_sids:
             continue
 
-        fp = _file_sha256(mp4, cache)
-        # Skip duplicate top-level Sxx/Sxx.mp4 if its exact copy inside v2/v3 was already promoted as winner
-        if len(parts) == 2 and top in matched_winner_sids:
+        is_winner = mp4 in winner_paths
+        if is_winner and top in matched_winner_sids:
             continue
 
-        is_winner = False
-        if len(target_sids) == 1 and target_sids[0] in top_winner_fp and top == target_sids[0] and len(parts) >= 3:
-            if fp == top_winner_fp[target_sids[0]]:
-                is_winner = True
-                matched_winner_sids.add(target_sids[0])
-        elif len(parts) == 2 and top in shots:
+        fp = _file_sha256(mp4, cache)
+        if len(parts) >= 3 and fp == top_winner_fp.get(top):
             is_winner = True
+            matched_winner_sids.add(top)
 
         # Provenance & ground-truth asset binding
         rcpt_path = mp4.with_name(mp4.stem + "_receipt.json")
