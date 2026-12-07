@@ -26,6 +26,12 @@ flowchart LR
 - **Three Synchronized Views + A/B Compare**: Switch seamlessly between Storyboard Wall, Reverse-Indexed Asset Library (`used_by` backlinks), and Pan/Zoom Infinite Canvas, plus side-by-side take comparison in the drawer.
 - **Zero Python Dependencies**: Pure Python 3.11+ standard library (`ffprobe` is optional for resolution/duration probing).
 
+## Moving and comparing takes
+
+After moving a take into the approved folder for its shot, refresh the scan. If the saved SHA-256 uniquely identifies the moved file, the shot selection and review notes follow it. The scan also checks reference files against their receipts and flags missing or changed inputs.
+
+Open the A/B view for two takes of one shot to compare their profile, seed, frame count, reference slots and Chinese prompt text. The storyboard shows the actual number of shots in the scan.
+
 ## Quick Start
 
 1. **Clone & run tests**:

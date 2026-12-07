@@ -1,7 +1,9 @@
 """Unit and HTTP integration tests for AIGC Director Review Board."""
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import threading
@@ -54,6 +56,56 @@ class ReviewBoardTests(unittest.TestCase):
         self.assertEqual(len(take["bound_assets"]), 1)
         self.assertTrue(take["bound_assets"][0]["exists"])
         self.assertIn(take["bound_assets"][0]["token"], media_map)
+
+    def scan_fixture(self):
+        project = self.tmp_dir / "project"
+        shutil.copytree(BOARD_ROOT / "demo_project", project)
+        cfg = dict(scanner.load_config(), project_root=str(project))
+        self.enterContext(mock.patch.object(scanner, "load_config", return_value=cfg))
+        self.enterContext(mock.patch.object(scanner, "PROBE_CACHE_PATH", self.tmp_dir / "cache.json"))
+        self.enterContext(mock.patch.object(server, "STATE_PATH", self.tmp_dir / "reviews.json"))
+        return project
+
+    def test_receipt_prefix_and_reference_drift(self):
+        project = self.scan_fixture()
+        receipt = next((project / "outputs/S01").rglob("*_receipt.json"))
+        data = json.loads(receipt.read_text("utf8"))
+        ref = data["input_files"][0]
+        image = project / ref["source_path"]
+        ref["sha256"] = hashlib.sha256(image.read_bytes()).hexdigest()[:12]
+        receipt.write_text(json.dumps(data), "utf8")
+        for status, stale in [("verified", False), ("drifted", True), ("missing", True)]:
+            shot = scanner.scan_project()[0]["shots"][0]
+            take = shot["takes"][0]
+            self.assertEqual(take["bound_assets"][0]["hash_status"], status)
+            self.assertEqual(take["stale_asset_count"], int(stale))
+            self.assertEqual(shot["has_stale_assets"], stale)
+            if status == "verified":
+                image.write_bytes(image.read_bytes() + b"changed")
+            elif status == "drifted":
+                image.unlink()
+
+    def test_refresh_rebinds_saved_reviews_after_move(self):
+        project = self.scan_fixture()
+        original = server.refresh_scan()["shots"][0]["takes"][0]
+        tid, digest = original["take_id"], original["content_sha256"]
+        reviews = {"shots": {"S01": {"picked_take_id": tid, "picked_content_sha256": digest}},
+                   "takes": {tid: {"note": "keep", "content_sha256": digest}}}
+        server.STATE_PATH.write_text(json.dumps(reviews), "utf8")
+        video = project / original["rel_path"]
+        approved = project / "outputs/01_approved"
+        approved.mkdir()
+        video.rename(approved / video.name)
+        moved = server.refresh_scan()["shots"][0]["takes"][0]["take_id"]
+        saved = json.loads(server.STATE_PATH.read_text("utf8"))
+        self.assertNotEqual(tid, moved)
+        self.assertEqual(saved["shots"]["S01"]["picked_take_id"], moved)
+        self.assertEqual(saved["takes"], {moved: reviews["takes"][tid]})
+
+    def test_storyboard_count_and_recipe_diff_rendering(self):
+        html = (BOARD_ROOT / "web/index.html").read_text("utf8")
+        self.assertIn("全部 ${shots.length} 镜", html)
+        self.assertIn("${recipeDiff(tA, tB)}", html)
 
     def test_http_server_endpoints_range_and_persistence(self) -> None:
         probe_cache = self.tmp_dir / "probe_cache.json"

@@ -26,7 +26,7 @@ BOARD_ROOT = Path(__file__).resolve().parent
 if str(BOARD_ROOT) not in sys.path:
     sys.path.insert(0, str(BOARD_ROOT))
 
-from scanner import load_config, scan_project
+from scanner import load_config, scan_project, update_stale_flag
 
 WEB_INDEX = BOARD_ROOT / "web" / "index.html"
 STATE_PATH = BOARD_ROOT / "data" / "review_state.json"
@@ -61,7 +61,47 @@ def _save_review_state() -> None:
     tmp.replace(STATE_PATH)
 
 
-def _seed_initial_defaults(project_data: dict[str, Any]) -> None:
+def _take_index(data: dict[str, Any]) -> dict[str, dict]:
+    return {t["take_id"]: t for s in data["shots"] for t in s["takes"]}
+
+
+def _rebind_moved_takes(data: dict[str, Any]) -> bool:
+    takes = _take_index(data)
+    changed = False
+
+    def resolve(tid, digest, sid, allow_other_shots=False):
+        if tid in takes:
+            return takes[tid]
+        matches = [t for t in takes.values() if digest and t["content_sha256"] == digest]
+        local = [t for t in matches if t["shot_id"] == sid]
+        candidates = local or (matches if allow_other_shots else [])
+        return candidates[0] if len(candidates) == 1 else None
+
+    for sid, record in _REVIEW_STATE["shots"].items():
+        tid = record.get("picked_take_id")
+        digest = record.get("picked_content_sha256")
+        take = resolve(tid, digest, sid)
+        if take and (tid != take["take_id"] or not digest):
+            record.update(picked_take_id=take["take_id"], picked_content_sha256=take["content_sha256"])
+            changed = True
+
+    reviews = _REVIEW_STATE["takes"]
+    for tid, record in list(reviews.items()):
+        digest = record.get("content_sha256")
+        take = resolve(tid, digest, tid.split("_", 1)[0], allow_other_shots=True)
+        if not take:
+            continue
+        new_id = take["take_id"]
+        if new_id != tid and new_id not in reviews:
+            reviews[new_id] = reviews.pop(tid)
+            changed = True
+        if not digest:
+            record["content_sha256"] = take["content_sha256"]
+            changed = True
+    return changed
+
+
+def _seed_initial_defaults(project_data: dict[str, Any]) -> bool:
     """Only seed defaults for shots that have no saved director state yet."""
     changed = False
     for s in project_data.get("shots") or []:
@@ -73,6 +113,7 @@ def _seed_initial_defaults(project_data: dict[str, Any]) -> None:
                 _REVIEW_STATE["shots"][sid] = {
                     "status": "pass",
                     "picked_take_id": approved_takes[0]["take_id"],
+                    "picked_content_sha256": approved_takes[0]["content_sha256"],
                     "note": "",
                     "updated_at": _now_str(),
                 }
@@ -81,12 +122,12 @@ def _seed_initial_defaults(project_data: dict[str, Any]) -> None:
                 _REVIEW_STATE["shots"][sid] = {
                     "status": "",
                     "picked_take_id": winner_takes[0]["take_id"],
+                    "picked_content_sha256": winner_takes[0]["content_sha256"],
                     "note": "",
                     "updated_at": _now_str(),
                 }
                 changed = True
-    if changed:
-        _save_review_state()
+    return changed
 
 
 def refresh_scan() -> dict[str, Any]:
@@ -96,7 +137,11 @@ def refresh_scan() -> dict[str, Any]:
         data, mmap = scan_project()
         _PROJECT_DATA = data
         _MEDIA_MAP = mmap
-        _seed_initial_defaults(data)
+        rebound = _rebind_moved_takes(data)
+        if _seed_initial_defaults(data) or rebound:
+            _save_review_state()
+        for shot in data["shots"]:
+            update_stale_flag(shot, _REVIEW_STATE)
         return data
 
 
@@ -314,10 +359,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
                         if k in body:
                             cur[k] = body[k]
                     cur["updated_at"] = ts
+                    if "picked_take_id" in body:
+                        take = _take_index(_PROJECT_DATA).get(cur["picked_take_id"])
+                        cur["picked_content_sha256"] = take["content_sha256"] if take else ""
                     _REVIEW_STATE["shots"][sid] = cur
-                    _save_review_state()
-                    self._send_json({"ok": True, "saved_at": ts, "record": cur})
-                    return
                 elif scope == "take":
                     tid = str(body.get("take_id") or "").strip()
                     if not tid:
@@ -328,11 +373,17 @@ class ReviewHandler(BaseHTTPRequestHandler):
                         if k in body:
                             cur[k] = body[k]
                     cur["updated_at"] = ts
+                    take = _take_index(_PROJECT_DATA).get(tid)
+                    if take:
+                        cur["content_sha256"] = take["content_sha256"]
                     _REVIEW_STATE["takes"][tid] = cur
-                    _save_review_state()
-                    self._send_json({"ok": True, "saved_at": ts, "record": cur})
+                else:
+                    self._send_json({"error": "invalid scope"}, status=400)
                     return
-            self._send_json({"error": "invalid scope"}, status=400)
+                for shot in _PROJECT_DATA["shots"]:
+                    update_stale_flag(shot, _REVIEW_STATE)
+                _save_review_state()
+                self._send_json({"ok": True, "saved_at": ts, "record": cur})
             return
 
         self._send_json({"error": f"Not found: {path}"}, status=404)
