@@ -66,6 +66,44 @@ class ReviewBoardTests(unittest.TestCase):
         self.enterContext(mock.patch.object(server, "STATE_PATH", self.tmp_dir / "reviews.json"))
         return project
 
+    def test_winner_copy_does_not_hide_sibling_candidate_or_its_receipt(self):
+        project = self.scan_fixture()
+        shot_dir = project / "outputs/S01"
+        iteration = shot_dir / "v1_baseline/S01_take1.mp4"
+        shutil.copyfile(iteration, shot_dir / "S01.mp4")
+        candidate = shot_dir / "alternate.mp4"
+        candidate.write_bytes(b"alternate cut")
+        (shot_dir / "alternate_receipt.json").write_text(
+            json.dumps({"prompt_zh": "Alternate framing"}), "utf8"
+        )
+
+        shot = server.refresh_scan()["shots"][0]
+        self.assertCountEqual([t["filename"] for t in shot["takes"]], [iteration.name, candidate.name])
+        winner, alternate = shot["takes"]
+        self.assertTrue(winner["is_winner"])
+        self.assertEqual(winner["filename"], iteration.name)
+        self.assertFalse(alternate["is_winner"])
+        self.assertEqual(alternate["prompt_zh"], "Alternate framing")
+        saved = json.loads(server.STATE_PATH.read_text("utf8"))
+        self.assertEqual(saved["shots"]["S01"]["picked_take_id"], winner["take_id"])
+
+    def test_only_the_named_shot_master_seeds_a_root_level_pick(self):
+        project = self.scan_fixture()
+        shot_dir = project / "outputs/S01"
+        (shot_dir / "alternate.mp4").write_bytes(b"alternate cut")
+
+        shot = server.refresh_scan()["shots"][0]
+        alternate = next(t for t in shot["takes"] if t["filename"] == "alternate.mp4")
+        self.assertFalse(alternate["is_winner"])
+        self.assertNotEqual(alternate["group_tag"], "winner")
+        self.assertNotIn("S01", server._load_review_state()["shots"])
+
+        (shot_dir / "S01.mp4").write_bytes(b"director cut")
+        shot = server.refresh_scan()["shots"][0]
+        winners = [t for t in shot["takes"] if t["is_winner"]]
+        self.assertEqual([t["filename"] for t in winners], ["S01.mp4"])
+        self.assertEqual(server._load_review_state()["shots"]["S01"]["picked_take_id"], winners[0]["take_id"])
+
     def test_receipt_prefix_and_reference_drift(self):
         project = self.scan_fixture()
         receipt = next((project / "outputs/S01").rglob("*_receipt.json"))
